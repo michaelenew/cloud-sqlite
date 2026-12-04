@@ -1,0 +1,19 @@
+[package]
+name = "cloudsqlite"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
+zstd = "0.14"
+crc32fast = "1.5"
+parking_lot = "0.12"
+rand = "0.9"
+lru = "0.16"
+thiserror = "2"
+log = "0.4"
+im = "15"
+
+[dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+env_logger = "0.11"
