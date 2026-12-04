@@ -91,7 +91,7 @@ What makes it fast rather than merely correct:
 
 - **Keep the upper tree levels local.** A lookup walks from the tree's root
   down to a leaf. The non-leaf pages are around 1% of the database but are on
-  the path of every query. Fetch them at open time and never evict them. Then
+  the path of every query. Fetch the top levels at open time and evict the rest last (see section 8). Then
   a cold lookup by key costs about one network round trip instead of one per
   tree level.
 - **Fetch neighbours.** A miss fetches a chunk of adjacent pages, not one
@@ -190,6 +190,57 @@ These are the things that would otherwise force a migration:
 5. A larger default page size (16 KB suggested), since changing it later
    means rewriting the database.
 
+### 8. Resource limits: a small machine, a huge database
+
+Local memory and local disk are both caches with fixed budgets. The bucket
+holds everything, so nothing local is precious except writes that have not
+been uploaded yet.
+
+- **Three tiers.** Memory, then local disk, then the bucket. Each of the
+  first two has a size limit set by the user. The disk budget may be zero.
+- **Pruned sync is the default.** Opening a database fetches only the top
+  of the manifest and the top two levels of each tree (megabytes). The rest
+  arrives when a query touches it.
+- **Full sync is the same mechanism.** A disk budget larger than the
+  database plus background fetching gives a complete local copy and fully
+  local read speed. There is no separate mode.
+- **Eviction is just deletion.** Objects never change, so a cached piece
+  identified by (object, offset) can never be out of date. No invalidation
+  logic is needed and the disk cache stays valid across restarts. Eviction
+  order: pages behind a running scan go first, then least recently used
+  leaf pages, then upper tree levels last.
+- **Upper tree levels are prioritised, not pinned.** At a terabyte they are
+  on the order of gigabytes, so they must live inside the budget too.
+- **Streaming a scan.** A scan reads leaf pages in order. We keep a bounded
+  window fetched ahead of it and drop what is behind, so memory use is the
+  window size regardless of table size.
+- **Writes larger than local storage.** Changed pages are uploaded as the
+  transaction runs and then become evictable like any other page. The
+  transaction's private page map is built as new manifest tree nodes, which
+  can also be uploaded early; commit swaps the root. If the uploader falls
+  behind, the writer is slowed rather than allowed to fill memory.
+- **No undo copy.** SQLite normally saves the old version of every page it
+  changes so it can roll back, which for a huge write would be a huge local
+  file. Old versions already exist in the bucket, so the plug-in should
+  record only which pages changed. How to do this with unmodified SQLite is
+  a question for the phase 0 spike.
+- **Working space for sorts.** Sorting or grouping without a suitable index
+  makes SQLite write temporary files that can approach the size of the
+  data. These go through the same plug-in, so they can overflow to a
+  scratch area in the bucket that is deleted automatically. Sorting writes
+  and reads these files front to back, which suits object storage.
+
+Floor: one root-to-leaf path, the matching slice of the manifest and the
+fetch-ahead window, i.e. tens of megabytes of memory and no disk.
+
+Limit: local speed applies to whatever fits in the local budgets. Beyond
+that, each miss costs a network round trip; the design keeps misses few and
+large, it cannot remove them.
+
+Future: a readers log, where readers record the manifest version they are
+using so the writer knows exactly what is safe to delete, replacing the
+fixed retention window.
+
 ## Phases
 
 **Phase 0: spike (about 1 to 2 weeks).** Skeleton plug-in backed by a fake
@@ -199,13 +250,14 @@ passes through the plug-in.
 
 **Phase 1: simple, like SQLite.** One library; open a bucket address the way
 you open a file. Immutable page objects, tree-shaped manifest, conditional
-commit, upload-while-running, fixed-budget cache, many readers and one
+commit, upload-while-running, memory and disk budgets with eviction, many readers and one
 writer. Exit test: a database 100 times larger than the memory budget stays
 within budget; killing the process at random points loses no acknowledged
 commit; a second writer is always rejected.
 
 **Phase 2: read and write speed.** Pinned upper tree levels, neighbour
-fetch, read-ahead, fetch-ahead for bulk writes, the merge job with
+fetch, read-ahead, fetch-ahead for bulk writes, temporary files overflowing to the bucket,
+the merge job with
 table-aware layout, writer cleanup. Exit test: cold lookup by key in at most
 two round trips; published numbers against turbolite and Litestream's VFS.
 
