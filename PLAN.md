@@ -31,7 +31,7 @@ the database, and only the pages it actually needs travel over the network.
 The gap: nobody offers, as open and dependable software, all three of
 (1) commits that are safe in the bucket before they are acknowledged,
 (2) lazy, memory-bounded reading that understands SQLite's tree layout, and
-(3) built-in protection against two writers plus replicas and failover.
+(3) built-in protection against two writers, with any number of readers.
 Each piece exists somewhere; the combination, done carefully, does not.
 
 Honest caveat: this space is crowded and moving quickly. The value here is in
@@ -105,94 +105,124 @@ Limit worth stating: a truly cold query still pays at least one round trip
 per distinct region it touches. This design makes that number small; it
 cannot make it zero.
 
-### 4. Writing: when is a commit "done"?
+### 4. Writing: upload first, commit last
 
-This is the central trade-off and should be a per-database setting:
+Uploading data and committing are separate steps.
 
-- **Safe mode (default).** Commit returns only after the log segment is
-  stored in the bucket. Nothing acknowledged is ever lost. Costs one upload
-  per commit batch: tens of ms on standard S3. Commits arriving together
-  share one upload.
-- **Fast mode.** Commit returns once written locally, uploads happen every
-  N ms. Local-disk speed, but a machine loss can lose the last N ms. This is
-  what Litestream does.
-- **Fast and safe (later phase).** Send each commit to two or three peer
-  machines and acknowledge once a majority has it, upload to the bucket in
-  the background. This is Cloudflare's design and is where true distribution
-  enters.
+- **Upload while the transaction runs.** Changed pages stream to the bucket
+  as new, invisible objects, in parallel and compressed, while SQLite is
+  still working.
+- **Commit is one small write.** "Replace the manifest only if it has not
+  changed since I read it." It costs tens of ms whether the transaction was
+  1 MB or 100 GB. A crash or rollback before that point leaves orphan
+  objects and nothing else.
+- **Small commits.** Commits arriving together share one upload. A
+  per-database "fast" setting may acknowledge locally and upload every N ms,
+  accepting the loss of the last N ms if the machine dies.
+- **Fetch ahead when writing.** Changing a row means fetching its page
+  first. With the upper tree levels held locally, a bulk write can work out
+  which pages it needs and fetch them in parallel instead of one at a time.
+- **Later: upload differences, not whole pages,** for scattered updates.
 
 Cost note: uploads cost about $5 per million on S3. A database committing ten
 times a second around the clock, one upload each, is roughly $130 a month, so
 batching matters. An idle database costs only its storage.
 
-### 5. Distribution, in stages
+### 5. The bucket is the authority
 
-**One writer at a time, enforced by the bucket itself.** Modern object stores
-support "write this only if it does not already exist" and "replace this only
-if it has not changed since I read it" (S3 added these in 2024). So a writer
-uploads log segment N+1 with the condition "only if N+1 does not exist". If
-an old writer that everyone thought was dead wakes up and tries the same
-number, exactly one of them succeeds and the other learns it has been
-replaced. No clocks and no separate coordination service are needed for
-safety; a time-limited lease is used only to decide who should try.
+This follows the pattern used by Spark with Delta Lake or Iceberg: immutable
+data objects plus an atomically replaced manifest, with compute that holds
+no state of its own.
 
-**Read replicas.** Any machine can open the same bucket read-only and poll
-for new log segments. Staleness equals the polling interval.
+- **Many readers.** A reader is any process with bucket access and a cache.
+  There are no replicas. A reader notes the manifest version when its query
+  starts and sees exactly that version until it finishes.
+- **One writer, enforced by the bucket.** Only the conditional manifest
+  write can commit, so if two processes both believe they are the writer,
+  exactly one succeeds and the other learns it has been replaced. No clocks
+  or coordination service are needed for safety.
+- **The writer cleans up.** Superseded and orphaned objects are deleted by
+  the writer, but only once they are older than a retention window (say one
+  hour). Readers do not register anywhere, so the window is what protects a
+  running query; a query that runs longer than the window fails cleanly.
+  Cleanup is never needed for correctness: if the writer dies, garbage just
+  waits for the next one.
+- **Many writers, later if needed.** Workers that only add new objects do
+  not conflict, so many can upload at once while a single commit step
+  adopts their work.
 
-**Failover.** A standby is just a replica that takes the lease when the
-writer stops renewing it.
+### 6. Parallel reads across workers, later
 
-**Scale by number of databases.** One writer per database, but unlimited
-databases, each free when idle. This is how Cloudflare and Turso scale too.
+Every worker that opens the same manifest version sees an identical
+database, so the hard part of distributed querying (a consistent picture
+across machines) is already solved by the storage design.
 
-**Several writers on one database (optional, last).** Each writer records
-which pages it read and wrote; at commit, it is rejected and retried if
-another writer changed a page it read. This likely needs SQLite's
-experimental concurrent-transaction branch, i.e. the one place a fork may be
-justified. Deferred until there is a concrete need.
+- **Splitting.** The top of a table's tree divides its keys into ranges of
+  roughly equal size. A coordinator reads that (it is already cached) and
+  hands each worker one range.
+- **Running.** Each worker runs the same SQL on unmodified SQLite with an
+  extra "key between A and B" condition, against the pinned version.
+  Because each worker can reach the whole database, including indexes,
+  lookups into other tables just work with no data exchanged between
+  workers.
+- **Combining.** Filters concatenate; counts and sums add up; sorted output
+  is merged.
+- **Staging.** Threads in one process first, then separate machines. The
+  mechanism is identical.
+- **Limits.** This covers scan, filter, aggregate and lookup-join queries.
+  Other shapes (joins of two huge tables with no useful index, window
+  functions, recursive queries) fall back to a single worker, which is
+  always correct. SQLite stores data row by row, so for pure analytics it
+  stays several times slower per processor than column-oriented engines.
+
+### 7. What must be right in the file format from day one
+
+These are the things that would otherwise force a migration:
+
+1. Every manifest version is immutable and has an identifier a reader can
+   be told to use.
+2. The manifest is itself a tree of small objects, not one object, so it
+   scales to terabytes and a worker can load only the part for its range.
+3. Page numbers are always looked up through the manifest, never computed
+   from position.
+4. The manifest carries a format version and room for optional sections
+   (for example per-range row counts) that old readers ignore.
+5. A larger default page size (16 KB suggested), since changing it later
+   means rewriting the database.
 
 ## Phases
 
 **Phase 0: spike (about 1 to 2 weeks).** Skeleton plug-in backed by a fake
 in-memory bucket. Goal: prove we can reliably see where each transaction
-starts and ends from inside the plug-in. Two candidate methods: SQLite's
-"batch atomic write" feature, where it hands the plug-in all changed pages of
-a transaction in one bracket, or watching its rollback journal. Pick one.
-Exit test: SQLite's own test suite passes through the plug-in.
+starts and ends from inside the plug-in. Exit test: SQLite's own test suite
+passes through the plug-in.
 
-**Phase 1: single machine, real bucket.** Log segments, manifest, safe-mode
-commits, fixed-budget cache, byte-range reads. Exit test: open a database
-100 times larger than the memory budget, run point lookups and a full scan,
-memory stays within budget; kill the process at random points, no
-acknowledged commit is lost.
+**Phase 1: simple, like SQLite.** One library; open a bucket address the way
+you open a file. Immutable page objects, tree-shaped manifest, conditional
+commit, upload-while-running, fixed-budget cache, many readers and one
+writer. Exit test: a database 100 times larger than the memory budget stays
+within budget; killing the process at random points loses no acknowledged
+commit; a second writer is always rejected.
 
-**Phase 2: read speed.** Pinned upper tree levels, neighbour fetch,
-read-ahead, the merge job with table-aware layout, compression. Exit test:
-cold lookup by key in at most two round trips; publish numbers against
-turbolite and Litestream's VFS on the same data.
+**Phase 2: read and write speed.** Pinned upper tree levels, neighbour
+fetch, read-ahead, fetch-ahead for bulk writes, the merge job with
+table-aware layout, writer cleanup. Exit test: cold lookup by key in at most
+two round trips; published numbers against turbolite and Litestream's VFS.
 
-**Phase 3: safety and replicas.** Conditional-write fencing, leases, read
-replicas, failover, cleanup of old segments. Exit test: a simulator that
-injects crashes, pauses, slow and failed network calls and duplicate
-writers, with a checker confirming no lost commits and no inconsistent
-reads across thousands of randomised runs.
+**Phase 3: hardening.** A simulator that injects crashes, pauses, slow and
+failed network calls and duplicate writers, with a checker confirming no
+lost commits and no inconsistent reads across thousands of randomised runs.
 
-**Phase 4: fast and safe.** Local log plus majority acknowledgement from
-peers, bucket upload in the background.
+**Phase 4: parallel reads.** Range splitting across threads, then machines.
 
-**Phase 5: optional.** Several writers, database branching, time-travel
-queries.
+**Phase 5: as needed.** Parallel build with atomic adoption, many writers,
+page differences, database branching.
 
 ## Open questions for the owner
 
-1. What does "distributed" need to mean first: replicas and failover
-   (planned in phase 3), or several writers at once (much harder, phase 5)?
-2. Is tens of ms per commit acceptable as the default, or is fast mode the
-   expected default?
-3. Rust, or a preference for C, Zig or Go?
-4. Start fresh (recommended, borrowing ideas from turbolite, Graft and
-   Litestream's file format), or build on top of one of them?
-5. Which object stores must work on day one?
+1. Is tens of ms per small commit acceptable as the default?
+2. Rust, or a preference for C, Zig or Go?
+3. Which object stores must work on day one?
 
 ## Sources
 
