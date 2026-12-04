@@ -1,0 +1,426 @@
+//! The VFS that SQLite sees: main database files backed by the engine,
+//! everything else (journals, temp files) backed by scratch files.
+
+use crate::engine::{Config, Database, Error, OPage, Overlay, Snapshot};
+use crate::scratch::{ScratchConfig, ScratchFile, ScratchStats, Spill};
+use crate::vfs::{self, FileImpl, LOCK_NONE, LOCK_RESERVED, LOCK_SHARED, SQLITE_IOERR, SQLITE_OK, VfsImpl};
+use libsqlite3_sys as ffi;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::ffi::{c_int, c_void};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+
+/// Commit failed because another writer committed first. Nothing was
+/// applied; roll back and retry the transaction.
+pub const IOERR_CONFLICT: c_int = SQLITE_IOERR | (100 << 8);
+/// The commit request failed in a way that leaves its outcome unknown. The
+/// next read transaction re-reads the bucket and shows the truth.
+pub const IOERR_IN_DOUBT: c_int = SQLITE_IOERR | (101 << 8);
+/// Reading or writing the bucket failed.
+pub const IOERR_STORE: c_int = SQLITE_IOERR | (102 << 8);
+
+pub struct CloudVfs {
+    pub cfg: Arc<Config>,
+    dbs: Mutex<HashMap<String, Arc<Database>>>,
+    named: Mutex<HashMap<String, Arc<ScratchFile>>>,
+    pub scratch_stats: Arc<ScratchStats>,
+}
+
+impl CloudVfs {
+    pub fn new(cfg: Config) -> Arc<CloudVfs> {
+        Arc::new(CloudVfs { cfg: Arc::new(cfg), dbs: Default::default(), named: Default::default(), scratch_stats: Default::default() })
+    }
+
+    /// The engine object for an open (or previously opened) database.
+    pub fn database(&self, name: &str) -> Option<Arc<Database>> {
+        self.dbs.lock().get(name).cloned()
+    }
+
+    /// Forget all in-process state for `name`, as if this process restarted.
+    /// Only safe when no connection has the database open.
+    pub fn forget(&self, name: &str) {
+        self.dbs.lock().remove(name);
+    }
+
+    fn scratch_cfg(&self) -> ScratchConfig {
+        ScratchConfig {
+            chunk: 256 << 10,
+            mem_per_file: self.cfg.scratch_mem_bytes,
+            spill: match &self.cfg.scratch_dir {
+                Some(d) => Spill::Dir(d.clone()),
+                None => Spill::Bucket {
+                    store: self.cfg.store.clone(),
+                    prefix: format!("{}tmp/{:016x}/", self.cfg.prefix, rand::random::<u64>()),
+                },
+            },
+        }
+    }
+}
+
+fn err_code(e: &Error) -> c_int {
+    match e {
+        Error::Conflict(_) => IOERR_CONFLICT,
+        Error::InDoubt(_) => IOERR_IN_DOUBT,
+        _ => IOERR_STORE,
+    }
+}
+
+impl VfsImpl for CloudVfs {
+    fn open(&self, name: Option<&str>, flags: c_int) -> Result<(Box<dyn FileImpl>, c_int), c_int> {
+        if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 {
+            let name = name.ok_or(vfs::SQLITE_CANTOPEN)?;
+            let db = {
+                let mut dbs = self.dbs.lock();
+                match dbs.get(name) {
+                    Some(d) => d.clone(),
+                    None => {
+                        let d = Database::open(name, self.cfg.clone()).map_err(|e| {
+                            log::error!("cannot open {name}: {e}");
+                            vfs::SQLITE_CANTOPEN
+                        })?;
+                        dbs.insert(name.to_string(), d.clone());
+                        d
+                    }
+                }
+            };
+            let mut out = flags;
+            if self.cfg.read_only {
+                out = (out & !(ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE)) | ffi::SQLITE_OPEN_READONLY;
+            }
+            return Ok((Box::new(MainFile { db, level: LOCK_NONE, pin: None, overlay: None }), out));
+        }
+        if flags & ffi::SQLITE_OPEN_WAL != 0 {
+            return Err(vfs::SQLITE_CANTOPEN);
+        }
+        let f = match name {
+            Some(n) => {
+                let mut named = self.named.lock();
+                named.entry(n.to_string()).or_insert_with(|| ScratchFile::new(self.scratch_cfg(), self.scratch_stats.clone())).clone()
+            }
+            None => ScratchFile::new(self.scratch_cfg(), self.scratch_stats.clone()),
+        };
+        Ok((Box::new(ScratchHandle(f)), flags))
+    }
+
+    fn delete(&self, name: &str) -> c_int {
+        self.named.lock().remove(name);
+        SQLITE_OK
+    }
+
+    fn access(&self, name: &str, _flags: c_int) -> Result<bool, c_int> {
+        if self.dbs.lock().contains_key(name) {
+            return Ok(true);
+        }
+        Ok(self.named.lock().get(name).is_some_and(|f| f.size() > 0))
+    }
+}
+
+struct ScratchHandle(Arc<ScratchFile>);
+
+impl FileImpl for ScratchHandle {
+    fn read(&mut self, buf: &mut [u8], off: u64) -> c_int {
+        self.0.read(buf, off)
+    }
+    fn write(&mut self, buf: &[u8], off: u64) -> c_int {
+        self.0.write(buf, off)
+    }
+    fn truncate(&mut self, size: u64) -> c_int {
+        self.0.truncate(size)
+    }
+    fn size(&mut self) -> Result<u64, c_int> {
+        Ok(self.0.size())
+    }
+    fn device_characteristics(&self) -> c_int {
+        ffi::SQLITE_IOCAP_SAFE_APPEND | ffi::SQLITE_IOCAP_POWERSAFE_OVERWRITE
+    }
+}
+
+/// One connection's handle on a database.
+struct MainFile {
+    db: Arc<Database>,
+    level: c_int,
+    /// The version this connection's current transaction reads.
+    pin: Option<Arc<Snapshot>>,
+    /// Changes of the current write transaction.
+    overlay: Option<Overlay>,
+}
+
+impl MainFile {
+    fn snap(&self) -> Arc<Snapshot> {
+        self.pin.clone().unwrap_or_else(|| self.db.latest())
+    }
+
+    fn page_size(&self) -> u32 {
+        match &self.overlay {
+            Some(o) if o.page_size > 0 => o.page_size,
+            _ => self.snap().page_size,
+        }
+    }
+
+    fn size_pages(&self) -> u32 {
+        match &self.overlay {
+            Some(o) => o.size_pages,
+            None => self.snap().db_pages,
+        }
+    }
+
+    fn overlay(&mut self) -> &mut Overlay {
+        if self.overlay.is_none() {
+            self.overlay = Some(Overlay::new(&self.snap()));
+        }
+        self.overlay.as_mut().unwrap()
+    }
+
+    /// Current content of page `pgno` as this transaction sees it.
+    fn page(&self, pgno: u32, out: &mut [u8]) -> Result<(), c_int> {
+        let snap = self.snap();
+        if let Some(o) = &self.overlay {
+            match o.pages.get(&pgno) {
+                Some(OPage::Mem(b)) => {
+                    out.copy_from_slice(b);
+                    return Ok(());
+                }
+                Some(OPage::Staged(l)) => {
+                    let p = self.db.fetch(l, pgno).map_err(|e| err_code(&e))?;
+                    out.copy_from_slice(&p);
+                    return Ok(());
+                }
+                None if pgno > o.min_size || pgno > o.size_pages => {
+                    out.fill(0);
+                    return Ok(());
+                }
+                None => {}
+            }
+        }
+        self.db.read_page(&snap, pgno, out).map_err(|e| {
+            log::warn!("read of page {pgno} failed: {e}");
+            err_code(&e)
+        })
+    }
+
+    fn commit(&mut self) -> c_int {
+        let Some(ov) = self.overlay.take() else { return SQLITE_OK };
+        if !ov.touched {
+            return SQLITE_OK;
+        }
+        let base = self.snap();
+        match self.db.commit(&base, &ov) {
+            Ok(s) => {
+                self.pin = Some(s);
+                SQLITE_OK
+            }
+            Err(e) => {
+                log::warn!("commit of {} failed: {e}", self.db.name);
+                err_code(&e)
+            }
+        }
+    }
+}
+
+impl FileImpl for MainFile {
+    fn read(&mut self, buf: &mut [u8], off: u64) -> c_int {
+        let ps = self.page_size() as u64;
+        let size = ps * self.size_pages() as u64;
+        if ps == 0 || off >= size {
+            buf.fill(0);
+            return vfs::SQLITE_IOERR_SHORT_READ;
+        }
+        let mut page = vec![0u8; ps as usize];
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let at = off + pos as u64;
+            if at >= size {
+                buf[pos..].fill(0);
+                return vfs::SQLITE_IOERR_SHORT_READ;
+            }
+            let pgno = (at / ps) as u32 + 1;
+            let po = (at % ps) as usize;
+            let n = (buf.len() - pos).min(ps as usize - po);
+            if po == 0 && n == ps as usize {
+                if let Err(rc) = self.page(pgno, &mut buf[pos..pos + n]) {
+                    return rc;
+                }
+            } else {
+                if let Err(rc) = self.page(pgno, &mut page) {
+                    return rc;
+                }
+                buf[pos..pos + n].copy_from_slice(&page[po..po + n]);
+            }
+            pos += n;
+        }
+        SQLITE_OK
+    }
+
+    fn write(&mut self, buf: &[u8], off: u64) -> c_int {
+        if self.db.cfg.read_only {
+            return vfs::SQLITE_READONLY;
+        }
+        let mut ps = self.page_size();
+        if ps == 0 {
+            // New database: learn the page size from the header being written.
+            if off != 0 || buf.len() < 100 {
+                return ffi::SQLITE_IOERR_WRITE;
+            }
+            ps = match u16::from_be_bytes([buf[16], buf[17]]) {
+                1 => 65536,
+                n => n as u32,
+            };
+            self.overlay().page_size = ps;
+        }
+        let ps64 = ps as u64;
+        let pgno = (off / ps64) as u32 + 1;
+        let po = (off % ps64) as usize;
+        if po + buf.len() > ps as usize {
+            log::error!("write spans pages (off={off} len={}, page size {ps}): changing page size is not supported", buf.len());
+            return ffi::SQLITE_IOERR_WRITE;
+        }
+        let data: Box<[u8]> = if po == 0 && buf.len() == ps as usize {
+            buf.into()
+        } else {
+            let mut p = vec![0u8; ps as usize];
+            if pgno <= self.size_pages()
+                && let Err(rc) = self.page(pgno, &mut p)
+            {
+                return rc;
+            }
+            p[po..po + buf.len()].copy_from_slice(buf);
+            p.into_boxed_slice()
+        };
+        let o = self.overlay();
+        o.touched = true;
+        o.page_size = ps;
+        if let Some(OPage::Mem(old)) = o.pages.insert(pgno, OPage::Mem(data)) {
+            o.mem_bytes -= old.len();
+        }
+        o.mem_bytes += ps as usize;
+        o.size_pages = o.size_pages.max(pgno);
+        if o.mem_bytes > self.db.cfg.write_buffer_bytes {
+            let db = self.db.clone();
+            let o = self.overlay.as_mut().unwrap();
+            if let Err(e) = db.stage(o) {
+                log::warn!("early upload failed: {e}");
+                return IOERR_STORE;
+            }
+        }
+        SQLITE_OK
+    }
+
+    fn truncate(&mut self, size: u64) -> c_int {
+        let ps = self.page_size() as u64;
+        if ps == 0 {
+            return SQLITE_OK;
+        }
+        let n = size.div_ceil(ps) as u32;
+        let o = self.overlay();
+        if n != o.size_pages {
+            o.touched = true;
+        }
+        o.size_pages = n;
+        o.min_size = o.min_size.min(n);
+        let drop: Vec<u32> = o.pages.keys().copied().filter(|p| *p > n).collect();
+        for p in drop {
+            if let Some(OPage::Mem(b)) = o.pages.remove(&p) {
+                o.mem_bytes -= b.len();
+            }
+        }
+        SQLITE_OK
+    }
+
+    fn size(&mut self) -> Result<u64, c_int> {
+        Ok(self.page_size() as u64 * self.size_pages() as u64)
+    }
+
+    fn lock(&mut self, want: c_int) -> c_int {
+        if want >= LOCK_RESERVED && self.db.cfg.read_only {
+            return vfs::SQLITE_READONLY;
+        }
+        let (rc, got) = self.db.locks.lock(self.level, want);
+        if rc == SQLITE_OK && self.level == LOCK_NONE && got >= LOCK_SHARED {
+            match self.db.snapshot_for_read() {
+                Ok(s) => self.pin = Some(s),
+                Err(e) => {
+                    log::warn!("cannot start a read of {}: {e}", self.db.name);
+                    self.level = self.db.locks.unlock(got, LOCK_NONE);
+                    return err_code(&e);
+                }
+            }
+        }
+        self.level = got;
+        rc
+    }
+
+    fn unlock(&mut self, want: c_int) -> c_int {
+        if want < LOCK_RESERVED {
+            // No commit happened (or it already took the overlay): discard.
+            self.overlay = None;
+        }
+        if want == LOCK_NONE {
+            self.pin = None;
+        }
+        self.level = self.db.locks.unlock(self.level, want);
+        SQLITE_OK
+    }
+
+    fn check_reserved(&mut self) -> Result<bool, c_int> {
+        Ok(self.db.locks.reserved())
+    }
+
+    fn file_control(&mut self, op: c_int, _arg: *mut c_void) -> c_int {
+        match op {
+            ffi::SQLITE_FCNTL_COMMIT_PHASETWO => self.commit(),
+            _ => vfs::SQLITE_NOTFOUND,
+        }
+    }
+
+    fn pragma(&mut self, name: &str, value: Option<&str>) -> Option<Result<Option<String>, String>> {
+        let name = name.to_ascii_lowercase();
+        match name.as_str() {
+            "journal_mode" => match value.map(|v| v.to_ascii_lowercase()) {
+                Some(v) if v == "wal" || v == "off" => {
+                    Some(Err(format!("cloudsqlite: journal_mode={v} is not supported (use DELETE, TRUNCATE, PERSIST or MEMORY)")))
+                }
+                _ => None,
+            },
+            "cloudsqlite_version" => Some(Ok(Some(self.snap().version.to_string()))),
+            "cloudsqlite_refresh" => Some(match self.db.refresh(true) {
+                Ok(s) => Ok(Some(s.version.to_string())),
+                Err(e) => Err(e.to_string()),
+            }),
+            "cloudsqlite_checkpoint" => Some(self.db.checkpoint_now().map(|_| None).map_err(|e| e.to_string())),
+            "cloudsqlite_stats" => {
+                let s = &self.db.store.stats;
+                let c = &self.db.cache.stats;
+                let d = &self.db.stats;
+                Some(Ok(Some(format!(
+                    "version={} gets={} get_bytes={} puts={} put_bytes={} lists={} cache_hits={} cache_misses={} cache_used={} commits={} conflicts={} checkpoints={} staged_pages={}",
+                    self.snap().version,
+                    s.gets.load(Relaxed),
+                    s.get_bytes.load(Relaxed),
+                    s.puts.load(Relaxed),
+                    s.put_bytes.load(Relaxed),
+                    s.lists.load(Relaxed),
+                    c.hits.load(Relaxed),
+                    c.misses.load(Relaxed),
+                    self.db.cache.used(),
+                    d.commits.load(Relaxed),
+                    d.conflicts.load(Relaxed),
+                    d.checkpoints.load(Relaxed),
+                    d.staged_pages.load(Relaxed),
+                ))))
+            }
+            _ => None,
+        }
+    }
+
+    fn sector_size(&self) -> c_int {
+        // SQLite picks the default page size for new databases from this
+        // (capped at 8 KiB): bigger pages mean fewer round trips.
+        8192
+    }
+
+    fn device_characteristics(&self) -> c_int {
+        // Not POWERSAFE_OVERWRITE: with it SQLite ignores sector_size().
+        ffi::SQLITE_IOCAP_SAFE_APPEND
+    }
+}
