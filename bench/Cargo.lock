@@ -370,6 +370,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "futures",
+ "libc",
  "libsqlite3-sys",
  "log",
  "lru",

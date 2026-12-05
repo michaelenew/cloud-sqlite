@@ -456,15 +456,42 @@ Because SQLite must receive whole, exact pages, every column is still
 fetched: this saves 1.3-1.7x on bytes, but the cost of a scan still grows
 with the table's width.
 
+## New defaults: local disk for the cache and temporary files (December 2026)
+
+The first two recommendations below were adopted as defaults: with no
+settings, cloud-sqlite now keeps a disk cache of fetched pages and the
+overflow of temporary files in the machine's temporary directory (see the
+README). Same benchmarks, object storage (S3 API, 20 ms per request), with
+no settings at all:
+
+| Test | Old defaults | New defaults |
+|---|---:|---:|
+| Bulk update of 10% of rows | 7,978 ms | 619 ms |
+| GROUP BY, first run | 5,422 ms | 723 ms |
+| GROUP BY, repeated | 5,393 ms | 285 ms |
+| Filtered scan, repeated | 485 ms | 56 ms |
+| Join + GROUP BY, first run | 5,680 ms | 892 ms |
+| Width study, 64 columns: sum of one column, repeated | 401 ms | 27 ms |
+| Width study, 256 columns: sum of one column, repeated | 1,361 ms | 147 ms |
+| Width study, 256 columns: sum of one column, first run | 1,433 ms | 1,665 ms |
+
+Raw rows: `bench/results/localdisk-s3.jsonl` and `localdisk-wide.jsonl`.
+Repeated queries no longer fall off a cliff when the table outgrows the
+memory cache. The first read of a wide table is unchanged: it still fetches
+every column, which is the next problem to solve.
+
+Keeping pages compressed in memory was considered too and not done: with a
+disk cache behind the memory cache, it would only trade a disk read for a
+decompression on every access.
+
 ## Recommendations for cloud-sqlite
 
-1. **Default temporary files to local disk when the machine has one**, and
-   overflow to the bucket only when configured or when no disk is available.
-   This was the largest avoidable cost found (4-5x on GROUP BY and joins,
-   2.7x on a bulk update).
-2. **Size the page cache to the working set.** A repeated full scan with
-   the 64 MB default re-fetched everything (414 ms); with 512 MB it took
-   35-43 ms.
+1. **Default temporary files to local disk when the machine has one** (done,
+   see above). This was the largest avoidable cost found (4-5x on GROUP BY
+   and joins, 2.7x on a bulk update).
+2. **Size the page cache to the working set** (done by default with a disk
+   cache). A repeated full scan with the 64 MB memory cache alone
+   re-fetched everything (414 ms); with 512 MB it took 35-43 ms.
 3. **Don't compete with DuckDB on analytics.** Use cloud-sqlite where the
    workload is many small transactions and lookups against shared storage,
    which DuckDB cannot do on a bucket. For heavy analytics over the same

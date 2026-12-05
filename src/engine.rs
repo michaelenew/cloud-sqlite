@@ -27,7 +27,9 @@ pub struct Config {
     pub prefix: String,
     /// Memory for decoded pages and manifest leaves.
     pub mem_cache_bytes: usize,
-    /// Optional local-disk tier: directory and byte budget.
+    /// Local-disk tier for pages: directory and byte budget. `None`: on
+    /// the machine's temporary directory (see `localdisk`) unless
+    /// `use_local_disk` is off.
     pub disk_cache: Option<(PathBuf, u64)>,
     /// Changed pages held in memory before being uploaded early.
     pub write_buffer_bytes: usize,
@@ -35,8 +37,13 @@ pub struct Config {
     pub segment_bytes: usize,
     /// Memory per temporary file before it overflows.
     pub scratch_mem_bytes: usize,
-    /// Where temporary files overflow. `None`: to `{prefix}tmp/` in the bucket.
+    /// Where temporary files overflow. `None`: the machine's temporary
+    /// directory unless `use_local_disk` is off; the bucket (`{prefix}tmp/`)
+    /// when there is no usable local disk, or when a local write fails.
     pub scratch_dir: Option<PathBuf>,
+    /// Use the machine's temporary directory for whatever `disk_cache` and
+    /// `scratch_dir` leave unset. On by default.
+    pub use_local_disk: bool,
     pub read_only: bool,
     /// A read transaction may start on a version at most this old.
     pub refresh_interval: Duration,
@@ -106,6 +113,7 @@ impl Config {
             segment_bytes: 16 << 20,
             scratch_mem_bytes: 8 << 20,
             scratch_dir: None,
+            use_local_disk: true,
             read_only: false,
             refresh_interval: Duration::from_secs(1),
             read_ahead_bytes: 128 << 10,
@@ -335,6 +343,11 @@ impl Database {
     pub fn open(name: &str, cfg: Arc<Config>) -> Result<Arc<Database>> {
         let disk = match &cfg.disk_cache {
             Some((dir, budget)) => Some(DiskCache::new(dir.join(name.replace('/', "_")), *budget).map_err(|e| StoreError::Other(e.to_string()))?),
+            None if cfg.use_local_disk => crate::localdisk::base().and_then(|b| {
+                let dir = b.join("cache");
+                let budget = crate::localdisk::cache_budget(b)?;
+                DiskCache::new(dir.join(name.replace('/', "_")), budget).map_err(|e| log::warn!("no local disk cache: {e}")).ok()
+            }),
             None => None,
         };
         let store = Arc::new(Counting::new(cfg.store.clone()));

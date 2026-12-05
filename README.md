@@ -75,8 +75,17 @@ from the `object_store` library can be passed to `ObjStore::new`.
 A runnable version using a local directory as the bucket:
 `cargo run --release --example quickstart`.
 
+By default each process uses the machine's temporary directory (when it is
+writable and has at least 1 GB free) for two things: a disk cache of
+fetched pages (a quarter of the free space, at most 16 GB) and the overflow
+of SQLite's temporary files (sorts, GROUP BY, big transactions). If writing
+there fails, temporary files overflow to the bucket's `tmp/` area instead.
+The directory is removed when the process exits, and leftovers of crashed
+processes are removed by the next one. Set `use_local_disk: false` to keep
+nothing on local disk.
+
 Useful settings on `Config` (all have defaults): `mem_cache_bytes`,
-`disk_cache`, `write_buffer_bytes`, `scratch_mem_bytes`, `scratch_dir`,
+`disk_cache`, `use_local_disk` (on), `write_buffer_bytes`, `scratch_mem_bytes`, `scratch_dir`,
 `read_only`, `refresh_interval`, `gc_retention` (extra history to keep,
 zero by default), `gc_grace`, `reader_lease`, `tracker_interval`,
 `checkpoint_log_entries`, `merge_below_bytes`, `read_ahead` (on by
@@ -157,7 +166,7 @@ Comparison with stock SQLite and DuckDB, on local disk and on an S3 bucket:
   are refused.
 - **In WAL mode a big transaction is stored twice while it runs**: SQLite
   writes its pages to the `-wal` file (local scratch, which overflows to
-  `scratch_dir` or the bucket's `tmp/` area), and at `COMMIT` they are read
+  local disk, or the bucket's `tmp/` area when there is none), and at `COMMIT` they are read
   back and uploaded. Rollback mode uploads large transactions as they run
   instead, so it commits big transactions faster.
 - **A failure inside SQLite after a WAL commit was uploaded** is reported as

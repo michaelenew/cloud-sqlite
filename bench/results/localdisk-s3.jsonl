@@ -1,0 +1,15 @@
+{"system":"cloud-s3-defaults","test":"bulk_load","ms":796.449,"rows":1000000}
+{"system":"cloud-s3-defaults","test":"small_inserts","ms":24.794,"per":"commit"}
+{"system":"cloud-s3-defaults","test":"small_updates","ms":27.511,"per":"commit"}
+{"system":"cloud-s3-defaults","test":"bulk_update_10pct","ms":619.360}
+{"system":"cloud-s3-defaults","test":"point_lookup_cold","ms":86.151,"per":"lookup"}
+{"system":"cloud-s3-defaults","test":"agg_group_by_cold","ms":723.068,"result":275164502.36}
+{"system":"cloud-s3-defaults","test":"agg_group_by_warm","ms":285.321}
+{"system":"cloud-s3-defaults","test":"filter_scan_cold","ms":568.114,"result":17046.00}
+{"system":"cloud-s3-defaults","test":"filter_scan_warm","ms":56.090}
+{"system":"cloud-s3-defaults","test":"join_group_by_cold","ms":891.732,"result":200113928.84}
+{"system":"cloud-s3-defaults","test":"join_group_by_warm","ms":555.198}
+{"system":"cloud-s3-defaults","test":"point_lookup_warm","ms":0.006,"per":"lookup"}
+{"system":"cloud-s3-defaults","test":"range_1000_rows","ms":1.038,"per":"query"}
+{"system":"cloud-s3-defaults","test":"stored_size","ms":0.000,"mib":63.9}
+{"system":"cloud-s3-defaults","test":"peak_memory","ms":0.000,"mib":257.2}

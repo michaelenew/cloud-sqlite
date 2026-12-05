@@ -209,6 +209,7 @@ dependencies = [
  "crc32fast",
  "env_logger",
  "futures",
+ "libc",
  "libsqlite3-sys",
  "log",
  "lru",

@@ -58,17 +58,20 @@ impl CloudVfs {
     }
 
     fn scratch_cfg(&self) -> ScratchConfig {
-        ScratchConfig {
-            chunk: 256 << 10,
-            mem_per_file: self.cfg.scratch_mem_bytes,
-            spill: match &self.cfg.scratch_dir {
-                Some(d) => Spill::Dir(d.clone()),
-                None => Spill::Bucket {
-                    store: self.cfg.store.clone(),
-                    prefix: format!("{}tmp/{:016x}/", self.cfg.prefix, rand::random::<u64>()),
-                },
-            },
-        }
+        let bucket = || (self.cfg.store.clone(), format!("{}tmp/{:016x}/", self.cfg.prefix, rand::random::<u64>()));
+        let local = match &self.cfg.scratch_dir {
+            Some(d) => Some(d.clone()),
+            None if self.cfg.use_local_disk => crate::localdisk::base().map(|b| b.to_path_buf()),
+            None => None,
+        };
+        let (spill, fallback) = match local {
+            Some(d) => (Spill::Dir(d), Some(bucket())),
+            None => {
+                let (store, prefix) = bucket();
+                (Spill::Bucket { store, prefix }, None)
+            }
+        };
+        ScratchConfig { chunk: 256 << 10, mem_per_file: self.cfg.scratch_mem_bytes, spill, fallback }
     }
 }
 

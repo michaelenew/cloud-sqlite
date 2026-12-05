@@ -13,6 +13,7 @@ pub mod cloudvfs;
 pub mod engine;
 pub mod format;
 pub mod hints;
+pub mod localdisk;
 pub mod lock;
 pub mod pagemap;
 pub mod readahead;

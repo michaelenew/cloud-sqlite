@@ -26,6 +26,9 @@ pub struct ScratchConfig {
     pub chunk: usize,
     pub mem_per_file: usize,
     pub spill: Spill,
+    /// With `Spill::Dir`: where chunks go when the local write fails (for
+    /// example a full disk), as with `Spill::Bucket`.
+    pub fallback: Option<(Arc<dyn Store>, String)>,
 }
 
 #[derive(Default, Debug)]
@@ -45,6 +48,8 @@ struct Data {
     size: u64,
     mem: LruCache<u64, Chunk>,
     spilled: HashSet<u64>,
+    /// Spilled chunks that went to the fallback bucket.
+    in_bucket: HashSet<u64>,
     disk: Option<std::fs::File>,
 }
 
@@ -61,15 +66,38 @@ impl ScratchFile {
             id: rand::random(),
             cfg,
             stats,
-            d: Mutex::new(Data { size: 0, mem: LruCache::unbounded(), spilled: HashSet::new(), disk: None }),
+            d: Mutex::new(Data { size: 0, mem: LruCache::unbounded(), spilled: HashSet::new(), in_bucket: HashSet::new(), disk: None }),
         })
     }
 
-    fn key(&self, idx: u64) -> String {
-        match &self.cfg.spill {
-            Spill::Bucket { prefix, .. } => format!("{prefix}{:016x}/{idx:010}", self.id),
-            Spill::Dir(_) => unreachable!(),
+    /// Where chunk `idx` goes in the bucket: the bucket spill, or the
+    /// fallback of a directory spill.
+    fn bucket(&self, idx: u64) -> Option<(&Arc<dyn Store>, String)> {
+        let (store, prefix) = match (&self.cfg.spill, &self.cfg.fallback) {
+            (Spill::Bucket { store, prefix }, _) => (store, prefix),
+            (Spill::Dir(_), Some((store, prefix))) => (store, prefix),
+            (Spill::Dir(_), None) => return None,
+        };
+        Some((store, format!("{prefix}{:016x}/{idx:010}", self.id)))
+    }
+
+    fn put_bucket(&self, idx: u64, data: &[u8]) -> Result<(), c_int> {
+        let (store, key) = self.bucket(idx).ok_or(SQLITE_IOERR)?;
+        store.put(&key, data.to_vec(), PutMode::Overwrite).map_err(|e| {
+            log::warn!("scratch spill failed: {e}");
+            SQLITE_IOERR
+        })
+    }
+
+    fn write_local(&self, d: &mut Data, dir: &std::path::Path, idx: u64, data: &[u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        if d.disk.is_none() {
+            let p = dir.join(format!("scratch-{:016x}", self.id));
+            let f = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&p)?;
+            let _ = std::fs::remove_file(&p); // unlinked: vanishes on close
+            d.disk = Some(f);
         }
+        d.disk.as_ref().unwrap().write_all_at(data, idx * self.cfg.chunk as u64)
     }
 
     pub fn size(&self) -> u64 {
@@ -87,22 +115,20 @@ impl ScratchFile {
 
     fn spill_out(&self, d: &mut Data, idx: u64, data: &[u8]) -> Result<(), c_int> {
         match &self.cfg.spill {
-            Spill::Dir(dir) => {
-                use std::os::unix::fs::FileExt;
-                if d.disk.is_none() {
-                    let p = dir.join(format!("scratch-{:016x}", self.id));
-                    let f = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&p).map_err(|_| SQLITE_IOERR)?;
-                    let _ = std::fs::remove_file(&p); // unlinked: vanishes on close
-                    d.disk = Some(f);
+            Spill::Dir(dir) => match self.write_local(d, dir, idx, data) {
+                Ok(()) => {
+                    d.in_bucket.remove(&idx);
                 }
-                d.disk.as_ref().unwrap().write_all_at(data, idx * self.cfg.chunk as u64).map_err(|_| SQLITE_IOERR)?;
-            }
-            Spill::Bucket { store, .. } => {
-                store.put(&self.key(idx), data.to_vec(), PutMode::Overwrite).map_err(|e| {
-                    log::warn!("scratch spill failed: {e}");
-                    SQLITE_IOERR
-                })?;
-            }
+                Err(e) => {
+                    if self.cfg.fallback.is_none() {
+                        return Err(SQLITE_IOERR);
+                    }
+                    log::debug!("local scratch write failed ({e}); using the bucket");
+                    self.put_bucket(idx, data)?;
+                    d.in_bucket.insert(idx);
+                }
+            },
+            Spill::Bucket { .. } => self.put_bucket(idx, data)?,
         }
         self.stats.spilled_chunks.fetch_add(1, Relaxed);
         Ok(())
@@ -110,18 +136,17 @@ impl ScratchFile {
 
     fn load(&self, d: &mut Data, idx: u64) -> Result<Box<[u8]>, c_int> {
         let mut buf = vec![0u8; self.cfg.chunk];
-        match &self.cfg.spill {
-            Spill::Dir(_) => {
-                use std::os::unix::fs::FileExt;
-                d.disk.as_ref().unwrap().read_exact_at(&mut buf, idx * self.cfg.chunk as u64).map_err(|_| SQLITE_IOERR)?;
-            }
-            Spill::Bucket { store, .. } => {
-                let v = store.get(&self.key(idx)).map_err(|e| {
-                    log::warn!("scratch reload failed: {e}");
-                    SQLITE_IOERR
-                })?;
-                buf[..v.len()].copy_from_slice(&v);
-            }
+        let local = matches!(self.cfg.spill, Spill::Dir(_)) && !d.in_bucket.contains(&idx);
+        if local {
+            use std::os::unix::fs::FileExt;
+            d.disk.as_ref().ok_or(SQLITE_IOERR)?.read_exact_at(&mut buf, idx * self.cfg.chunk as u64).map_err(|_| SQLITE_IOERR)?;
+        } else {
+            let (store, key) = self.bucket(idx).ok_or(SQLITE_IOERR)?;
+            let v = store.get(&key).map_err(|e| {
+                log::warn!("scratch reload failed: {e}");
+                SQLITE_IOERR
+            })?;
+            buf[..v.len()].copy_from_slice(&v);
         }
         self.stats.reloaded_chunks.fetch_add(1, Relaxed);
         Ok(buf.into_boxed_slice())
@@ -228,21 +253,22 @@ impl ScratchFile {
 
 impl Drop for ScratchFile {
     fn drop(&mut self) {
-        let (n, spilled): (usize, Vec<u64>) = {
+        let (n, in_bucket): (usize, Vec<u64>) = {
             let d = self.d.get_mut();
-            (d.mem.len(), d.spilled.iter().copied().collect())
+            let in_bucket = match self.cfg.spill {
+                Spill::Bucket { .. } => d.spilled.iter().copied().collect(),
+                Spill::Dir(_) => d.in_bucket.iter().copied().collect(),
+            };
+            (d.mem.len(), in_bucket)
         };
         self.stats.mem_bytes.fetch_sub((n * self.cfg.chunk) as u64, Relaxed);
-        if let Spill::Bucket { store, .. } = &self.cfg.spill {
-            let keys: Vec<String> = spilled.iter().map(|i| self.key(*i)).collect();
-            if !keys.is_empty() {
-                let store = store.clone();
-                std::thread::spawn(move || {
-                    for k in keys {
-                        let _ = store.delete(&k);
-                    }
-                });
-            }
+        let keys: Vec<(Arc<dyn Store>, String)> = in_bucket.iter().filter_map(|i| self.bucket(*i).map(|(s, k)| (s.clone(), k))).collect();
+        if !keys.is_empty() {
+            std::thread::spawn(move || {
+                for (store, k) in keys {
+                    let _ = store.delete(&k);
+                }
+            });
         }
     }
 }
@@ -256,7 +282,7 @@ mod tests {
     fn spills_and_reloads_to_bucket() {
         let store = MemStore::new();
         let stats = Arc::new(ScratchStats::default());
-        let cfg = ScratchConfig { chunk: 1024, mem_per_file: 4096, spill: Spill::Bucket { store: store.clone(), prefix: "tmp/".into() } };
+        let cfg = ScratchConfig { chunk: 1024, mem_per_file: 4096, spill: Spill::Bucket { store: store.clone(), prefix: "tmp/".into() }, fallback: None };
         let f = ScratchFile::new(cfg, stats.clone());
         let data: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
         assert_eq!(f.write(&data, 3), SQLITE_OK);
@@ -273,5 +299,22 @@ mod tests {
         assert!(t[50..60].iter().all(|b| *b == 0));
         assert_eq!(t[60], 9);
         assert_eq!(f.read(&mut [0u8; 10], 60), SQLITE_IOERR_SHORT_READ);
+    }
+
+    #[test]
+    fn falls_back_to_bucket_when_local_disk_fails() {
+        let store = MemStore::new();
+        let stats = Arc::new(ScratchStats::default());
+        // A directory that cannot be created: every local write fails.
+        let dir = std::path::PathBuf::from("/proc/no-such-dir/scratch");
+        let cfg = ScratchConfig { chunk: 1024, mem_per_file: 4096, spill: Spill::Dir(dir), fallback: Some((store.clone(), "tmp/".into())) };
+        let f = ScratchFile::new(cfg, stats.clone());
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i * 13 % 251) as u8).collect();
+        assert_eq!(f.write(&data, 0), SQLITE_OK);
+        assert!(stats.spilled_chunks.load(Relaxed) > 0);
+        assert!(!store.list("tmp/", None).unwrap().is_empty());
+        let mut back = vec![0u8; data.len()];
+        assert_eq!(f.read(&mut back, 0), SQLITE_OK);
+        assert_eq!(back, data);
     }
 }

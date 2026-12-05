@@ -208,16 +208,20 @@ struct DiskState {
     cur_len: u64,
 }
 
+impl Drop for DiskCache {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 impl DiskCache {
+    /// A cache in a new subdirectory of `dir`, of its own: two caches never
+    /// share files, even when given the same directory. It starts empty
+    /// (entries are only useful with an index, which is in memory) and is
+    /// removed when the cache is dropped.
     pub fn new(dir: PathBuf, budget: u64) -> std::io::Result<DiskCache> {
+        let dir = dir.join(format!("{}-{:016x}", std::process::id(), rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
-        // Start empty: entries are only useful with an index, which is in memory.
-        for e in std::fs::read_dir(&dir)? {
-            let p = e?.path();
-            if p.extension().is_some_and(|x| x == "slab") {
-                let _ = std::fs::remove_file(p);
-            }
-        }
         let slab_bytes = (budget / 8).clamp(1 << 20, 64 << 20);
         let max_slabs = (budget / slab_bytes).max(2) as usize;
         Ok(DiskCache {
@@ -277,5 +281,29 @@ impl DiskCache {
         let n = *n;
         st.cur_len += data.len() as u64;
         st.index.insert(k, (n, off, data.len() as u32));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::ObjRef;
+
+    #[test]
+    fn disk_caches_sharing_a_directory_keep_apart() {
+        let dir = std::env::temp_dir().join(format!("csq-cache-test-{}", rand::random::<u64>()));
+        let a = DiskCache::new(dir.clone(), 8 << 20).unwrap();
+        let k = Key { obj: ObjRef::seg(1), off: 0 };
+        a.put(k, &[1u8; 100]);
+        // A second cache on the same directory must not clobber the first.
+        let b = DiskCache::new(dir.clone(), 8 << 20).unwrap();
+        b.put(k, &[2u8; 100]);
+        assert_eq!(a.get(&k).unwrap(), vec![1u8; 100]);
+        assert_eq!(b.get(&k).unwrap(), vec![2u8; 100]);
+        let sub = a.dir.clone();
+        drop(a);
+        assert!(!sub.exists(), "a cache removes its files when dropped");
+        drop(b);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
