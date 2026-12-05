@@ -114,3 +114,41 @@ fn extension_loading_goes_through_the_default_vfs() {
     assert!(err.to_string().contains("libnothing"), "unexpected error: {err}");
     c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);").unwrap();
 }
+
+/// The read-ahead's statement hook must leave everything a connection
+/// reports untouched: transactions depend on `changes()` and friends.
+#[test]
+fn statement_hook_leaves_connection_state_alone() {
+    let a = Machine::new(mem(), |_| {});
+    let c = a.open("state");
+    c.execute_batch(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
+         INSERT INTO t(v) SELECT x FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<500) SELECT x FROM c);",
+    )
+    .unwrap();
+    c.execute("UPDATE t SET v = v + 1 WHERE id <= 7", []).unwrap();
+    // A full scan (which the hook plans) between the UPDATE and changes().
+    let (sum, ch): (i64, i64) = c.query_row("SELECT (SELECT sum(v) FROM t), changes()", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(sum, 500 * 501 / 2 + 7);
+    assert_eq!(ch, 7, "changes() must report the UPDATE");
+    let total_before = c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0)).unwrap();
+    c.execute("INSERT INTO t(v) VALUES (42)", []).unwrap();
+    let id = c.last_insert_rowid();
+    let n: i64 = c.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 501);
+    assert_eq!(c.last_insert_rowid(), id);
+    assert_eq!(c.query_row("SELECT changes()", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0)).unwrap(), total_before + 1);
+    // The same pattern inside one transaction, as a bank transfer does it.
+    c.execute_batch(
+        "BEGIN; UPDATE t SET v = v - 5 WHERE id = 100 AND v >= 5;
+         UPDATE t SET v = v + 5 WHERE id = 2 AND changes() = 1; COMMIT;",
+    )
+    .unwrap();
+    let s: i64 = c.query_row("SELECT sum(v) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(s, 500 * 501 / 2 + 7 + 42, "the transfer must move money, not destroy it");
+    assert_eq!(c.query_row("SELECT v FROM t WHERE id = 100", [], |r| r.get::<_, i64>(0)).unwrap(), 95);
+    // An error message belongs to the statement that failed.
+    let e = c.execute("INSERT INTO nosuch VALUES (1)", []).unwrap_err();
+    assert!(e.to_string().contains("nosuch"), "{e}");
+}

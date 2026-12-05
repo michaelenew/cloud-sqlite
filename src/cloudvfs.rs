@@ -154,7 +154,7 @@ impl VfsImpl for CloudVfs {
             if self.cfg.read_only {
                 out = (out & !(ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE)) | ffi::SQLITE_OPEN_READONLY;
             }
-            return Ok((Box::new(MainFile { db, level: LOCK_NONE, pin: None, overlay: None, txn: None, wal, shm: None }), out));
+            return Ok((Box::new(MainFile { db, level: LOCK_NONE, pin: None, overlay: None, txn: None, wal, shm: None, reader: Default::default() }), out));
         }
         if flags & ffi::SQLITE_OPEN_WAL != 0 {
             let w = name.and_then(|n| self.wal_for(n)).ok_or(vfs::SQLITE_CANTOPEN)?;
@@ -226,6 +226,8 @@ struct MainFile {
     /// Set while in WAL mode (shared memory mapped). Reads then come from
     /// the version pinned at the WAL read lock; writes go through the log.
     shm: Option<ShmConn>,
+    /// Read-ahead state of this connection.
+    reader: Mutex<crate::readahead::Reader>,
 }
 
 impl MainFile {
@@ -277,7 +279,7 @@ impl MainFile {
                 return Ok(());
             }
         }
-        self.db.read_page(&snap, pgno, out).map_err(|e| {
+        self.db.read_page_with(&mut self.reader.lock(), &snap, pgno, out).map_err(|e| {
             log::warn!("read of page {pgno} failed: {e}");
             err_code(&e)
         })
@@ -431,9 +433,27 @@ impl FileImpl for MainFile {
         Ok(self.db.locks.reserved())
     }
 
-    fn file_control(&mut self, op: c_int, _arg: *mut c_void) -> c_int {
+    fn file_control(&mut self, op: c_int, arg: *mut c_void) -> c_int {
         match op {
             ffi::SQLITE_FCNTL_COMMIT_PHASETWO => self.commit(),
+            crate::hints::FCNTL_PROBE => SQLITE_OK,
+            crate::hints::FCNTL_SCHEMA_COOKIE if !self.db.cfg.read_ahead => vfs::SQLITE_NOTFOUND,
+            crate::hints::FCNTL_SCHEMA_COOKIE => {
+                // The cookie SQLite bumps on every schema change (page 1,
+                // offset 40): plans cached under an old one are not used.
+                let mut p1 = vec![0u8; self.page_size().max(512) as usize];
+                let cookie = match self.page(1, &mut p1) {
+                    Ok(()) => u32::from_be_bytes([p1[40], p1[41], p1[42], p1[43]]),
+                    Err(_) => 0,
+                };
+                unsafe { *(arg as *mut u32) = cookie };
+                SQLITE_OK
+            }
+            crate::hints::FCNTL_SCANS => {
+                let hints = unsafe { &*(arg as *const Vec<crate::readahead::ScanHint>) };
+                self.reader.lock().hint(hints);
+                SQLITE_OK
+            }
             _ => vfs::SQLITE_NOTFOUND,
         }
     }

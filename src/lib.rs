@@ -12,8 +12,10 @@ pub mod cache;
 pub mod cloudvfs;
 pub mod engine;
 pub mod format;
+pub mod hints;
 pub mod lock;
 pub mod pagemap;
+pub mod readahead;
 pub mod scratch;
 pub mod store;
 pub mod tracker;
@@ -31,5 +33,6 @@ use std::sync::Arc;
 pub fn register(name: &str, cfg: Config) -> Result<Arc<CloudVfs>, std::ffi::c_int> {
     let v = CloudVfs::new(cfg);
     vfs::register(name, v.clone(), false)?;
+    hints::install();
     Ok(v)
 }

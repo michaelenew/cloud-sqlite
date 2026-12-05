@@ -91,6 +91,17 @@ impl MemCache {
         i.hot_bytes + i.cold_bytes
     }
 
+    /// Whether `k` is cached, without counting a hit or touching recency.
+    pub fn contains(&self, k: &Key) -> bool {
+        {
+            let i = self.inner.lock();
+            if i.hot.contains(k) || i.cold.contains(k) {
+                return true;
+            }
+        }
+        self.disk.as_ref().is_some_and(|d| d.contains(k))
+    }
+
     pub fn get(&self, k: &Key) -> Option<Entry> {
         {
             let mut i = self.inner.lock();
@@ -203,6 +214,10 @@ impl DiskCache {
             max_slabs,
             st: Mutex::new(DiskState { index: HashMap::new(), slabs: Default::default(), next_slab: 0, cur_len: u64::MAX }),
         })
+    }
+
+    fn contains(&self, k: &Key) -> bool {
+        self.st.lock().index.contains_key(k)
     }
 
     fn get(&self, k: &Key) -> Option<Vec<u8>> {

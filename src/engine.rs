@@ -49,6 +49,11 @@ pub struct Config {
     /// ...or once this many pages changed since the last one.
     pub checkpoint_pages: usize,
     pub upload_threads: usize,
+    /// Background threads fetching pages ahead of scans (`readahead`).
+    pub fetch_threads: usize,
+    /// Read ahead of scans (`readahead`, `hints`). Off: fetch only what
+    /// SQLite asks for (plus `read_ahead_bytes` around each miss).
+    pub read_ahead: bool,
     pub commit_retries: u32,
     /// On open, fetch the page map and every b-tree interior page in the
     /// background, so cold lookups cost about one round trip.
@@ -72,6 +77,11 @@ pub struct Config {
     pub merge_budget_bytes: u64,
     /// Merge only when at least this many objects qualify.
     pub merge_min_objects: usize,
+    /// Garbage collection also rewrites, in tree order, the objects holding
+    /// a table or index of at least this many leaf pages whose leaves are
+    /// mostly not stored one after another (scans would read them in many
+    /// small pieces). 0 turns this off.
+    pub relayout_min_leaves: usize,
     /// Run garbage collection in the background after every this many
     /// checkpoints written by this machine; 0 turns automatic runs off.
     pub gc_every_checkpoints: u32,
@@ -103,6 +113,8 @@ impl Config {
             checkpoint_log_entries: 64,
             checkpoint_pages: 50_000,
             upload_threads: 8,
+            fetch_threads: 16,
+            read_ahead: true,
             commit_retries: 3,
             warm_on_open: true,
             gc_retention: Duration::ZERO,
@@ -112,6 +124,7 @@ impl Config {
             merge_below_bytes: 4 << 20,
             merge_budget_bytes: 64 << 20,
             merge_min_objects: 8,
+            relayout_min_leaves: 64,
             gc_every_checkpoints: 16,
             idle_recheck: Duration::from_secs(30),
             wal_test_pause: Duration::ZERO,
@@ -208,8 +221,12 @@ pub struct DbStats {
     pub refreshes: AtomicU64,
     pub staged_pages: AtomicU64,
     pub page_fetches: AtomicU64,
-    /// Pages brought in by sequential-scan prefetch.
+    /// Pages brought in by read-ahead.
     pub prefetched_pages: AtomicU64,
+    /// Read-ahead streams started because a statement's plan scans a tree.
+    pub hinted_streams: AtomicU64,
+    /// Read-ahead streams started because misses followed tree order.
+    pub detected_streams: AtomicU64,
     pub gc_runs: AtomicU64,
     pub merges: AtomicU64,
 }
@@ -252,6 +269,10 @@ pub struct Database {
     pub stats: DbStats,
     /// Scan detector: the last missed page and the current prefetch window.
     scan: Mutex<(u32, u32)>,
+    /// Background read-ahead.
+    pub fetcher: crate::readahead::Fetcher,
+    /// Which interior page lists which page (hints, see `readahead`).
+    pub parents: Mutex<crate::readahead::Parents>,
     me: std::sync::Weak<Database>,
     gc_running: std::sync::atomic::AtomicBool,
     /// Random id of this machine's readers-tracker record.
@@ -267,7 +288,7 @@ pub struct Pinned {
     _guard: crate::tracker::PinGuard,
 }
 
-fn page_is_hot(pgno: u32, p: &[u8]) -> bool {
+pub(crate) fn page_is_hot(pgno: u32, p: &[u8]) -> bool {
     let i = if pgno == 1 { 100 } else { 0 };
     pgno == 1 || matches!(p.get(i), Some(0x02) | Some(0x05))
 }
@@ -351,12 +372,15 @@ impl Database {
             hint_tx: Mutex::new(tx),
             stats: Default::default(),
             scan: Mutex::new((0, 0)),
+            fetcher: Default::default(),
+            parents: Default::default(),
             me: me.clone(),
             gc_running: Default::default(),
             machine_id: rand::random(),
             usage: Default::default(),
             closed: Default::default(),
         });
+        crate::readahead::Fetcher::start(&db, db.cfg.fetch_threads);
         // Register before reading anything: until the first real record,
         // "starting" stops garbage collection from deleting what we load.
         db.put_record(crate::tracker::Record::STARTING);
@@ -458,6 +482,7 @@ impl Database {
     /// Stop reporting: this machine will not read the database again.
     pub fn close(&self) {
         self.closed.store(true, Relaxed);
+        self.fetcher.stop();
         let _ = self.store.delete(&self.record_key());
     }
 
@@ -678,18 +703,14 @@ impl Database {
     /// reads ahead in the same object and caches every page it finds there.
     pub fn fetch(&self, loc: &Loc, pgno: u32) -> Result<Arc<[u8]>> {
         let k = Key::from(loc);
-        match self.cache.get(&k) {
-            Some(Entry::Page(p)) => return Ok(p),
-            Some(Entry::Raw(raw)) => {
-                if let Ok((got, page, _)) = format::decode_page(&raw)
-                    && got == pgno
-                {
-                    let page: Arc<[u8]> = page.into();
-                    self.cache.insert(k, Entry::Page(page.clone()), page_is_hot(pgno, &page));
-                    return Ok(page);
-                }
-            }
-            _ => {}
+        if let Some(p) = self.cached(&k, pgno) {
+            return Ok(p);
+        }
+        // Being read ahead: wait for it rather than fetching it twice.
+        if self.fetcher.wait(&k, Duration::from_secs(30))
+            && let Some(p) = self.cached(&k, pgno)
+        {
+            return Ok(p);
         }
         self.stats.page_fetches.fetch_add(1, Relaxed);
         let want = (loc.len as usize).max(self.cfg.read_ahead_bytes) as u64;
@@ -699,6 +720,7 @@ impl Database {
             return Err(format::FormatError::Corrupt(format!("expected page {pgno} at {:?}, found page {got_pgno}", loc)).into());
         }
         let page: Arc<[u8]> = page.into();
+        self.note_page(k, pgno, &page);
         self.cache.insert(k, Entry::Page(page.clone()), page_is_hot(pgno, &page));
         // Neighbours that came along with the read: keep them, but never
         // let read-ahead push out more than a quarter of the cache.
@@ -716,6 +738,25 @@ impl Database {
             pos += n;
         }
         Ok(page)
+    }
+
+    /// Page at `k` if cached, decoding it if it was read ahead.
+    fn cached(&self, k: &Key, pgno: u32) -> Option<Arc<[u8]>> {
+        let page = match self.cache.get(k)? {
+            Entry::Page(p) => p,
+            Entry::Raw(raw) => {
+                let (got, page, _) = format::decode_page(&raw).ok()?;
+                if got != pgno {
+                    return None;
+                }
+                let page: Arc<[u8]> = page.into();
+                self.cache.insert(*k, Entry::Page(page.clone()), page_is_hot(pgno, &page));
+                page
+            }
+            Entry::Leaf(_) => return None,
+        };
+        self.note_page(*k, pgno, &page);
+        Some(page)
     }
 
     pub fn page_arc(&self, snap: &Snapshot, pgno: u32) -> Result<Option<Arc<[u8]>>> {
@@ -802,11 +843,12 @@ impl Database {
         Ok(())
     }
 
-    /// Called on a cache miss. Misses that march forward through the page
-    /// numbers are a scan: fetch the next stretch of pages with parallel
-    /// range reads, doubling the stretch each time, up to a quarter of the
-    /// cache. A random lookup prefetches nothing.
-    fn on_miss(&self, snap: &Snapshot, pgno: u32) {
+    /// Called on a cache miss whose place in its tree is unknown (see
+    /// `readahead` for the tree-order case). Misses that march forward
+    /// through the page numbers are a scan: fetch the next stretch of pages
+    /// in the background, doubling the stretch each time, up to a quarter of
+    /// the cache. A random lookup prefetches nothing.
+    pub(crate) fn on_miss(&self, snap: &Snapshot, pgno: u32) {
         let ps = snap.page_size.max(512) as usize;
         let max_window = ((self.cache.budget() / 4) / ps).max(1) as u32;
         let window = {
@@ -818,9 +860,9 @@ impl Database {
             w
         };
         if window > 1 {
-            if let Err(e) = self.prefetch(snap, pgno, window) {
-                log::debug!("prefetch from page {pgno} failed: {e}");
-            }
+            let end = pgno.saturating_add(window).min(snap.db_pages);
+            let pages: Vec<u32> = (pgno + 1..=end).collect();
+            self.request(snap, &pages);
         }
     }
 
@@ -1324,12 +1366,92 @@ impl Database {
         Ok(rep)
     }
 
-    /// Copy the live pages of small or mostly-dead objects that the newest
-    /// checkpoint points at into large objects sorted by page number, then
-    /// write a checkpoint of the same version pointing at the copies.
-    /// Content is unchanged; the old objects become garbage once no reader
-    /// uses the old checkpoint. `sizes`: object key -> size in bytes.
-    /// Returns (objects merged, pages copied, bytes copied).
+    /// Every b-tree of `snap` walked in key order. Returns each page's rank
+    /// in that order (`u32::MAX`: in no tree, such as overflow and free
+    /// pages) and, per tree, its leaves in order. Each tree's interior
+    /// pages come just before the leaves they list. Reads interior pages
+    /// only (and the first leaf under each bottom interior page is never
+    /// read: all children of a page are at the same depth).
+    pub fn tree_order(&self, snap: &Snapshot) -> Result<(Vec<u32>, Vec<Vec<u32>>)> {
+        let mut rank = vec![u32::MAX; snap.db_pages as usize + 1];
+        let mut trees: Vec<Vec<u32>> = vec![];
+        let Some(p1) = self.page_arc(snap, 1)? else { return Ok((rank, trees)) };
+        let usable = crate::btree::usable_size(&p1);
+        // Roots: the schema tree (page 1) lists the others.
+        let mut roots = vec![1u32];
+        let mut stack = vec![(1u32, p1)];
+        while let Some((pg, data)) = stack.pop() {
+            match crate::btree::children(pg, &data) {
+                Some(ch) => {
+                    for c in ch {
+                        if let Some(d) = self.page_arc(snap, c)? {
+                            stack.push((c, d));
+                        }
+                    }
+                }
+                None => roots.extend(crate::btree::schema_roots(pg, &data, usable)),
+            }
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        let mut next = 0u32;
+        let mut put = |p: u32, rank: &mut Vec<u32>| {
+            if let Some(r) = rank.get_mut(p as usize)
+                && *r == u32::MAX
+            {
+                *r = next;
+                next += 1;
+            }
+        };
+        for root in roots {
+            let mut leaves = vec![];
+            // (page, its children, whether those children are leaves)
+            let mut stack: Vec<(Vec<u32>, usize, bool)> = vec![];
+            put(root, &mut rank);
+            if let Some(d) = self.page_arc(snap, root)?
+                && let Some(ch) = crate::btree::children(root, &d)
+            {
+                let leafy = match self.page_arc(snap, ch[0])? {
+                    Some(c) => !crate::btree::is_interior(ch[0], &c),
+                    None => true,
+                };
+                stack.push((ch, 0, leafy));
+            } else {
+                leaves.push(root);
+            }
+            while let Some((ch, i, leafy)) = stack.last_mut() {
+                if *i >= ch.len() {
+                    stack.pop();
+                    continue;
+                }
+                let c = ch[*i];
+                *i += 1;
+                put(c, &mut rank);
+                if *leafy {
+                    leaves.push(c);
+                    continue;
+                }
+                let Some(d) = self.page_arc(snap, c)? else { continue };
+                let Some(gc) = crate::btree::children(c, &d) else { continue };
+                let leafy = match self.page_arc(snap, gc[0])? {
+                    Some(x) => !crate::btree::is_interior(gc[0], &x),
+                    None => true,
+                };
+                stack.push((gc, 0, leafy));
+            }
+            trees.push(leaves);
+        }
+        Ok((rank, trees))
+    }
+
+    /// Copy live pages into large objects laid out in tree order (each
+    /// table's and index's pages together, in key order, so a scan reads
+    /// long stretches), then write a checkpoint of the same version
+    /// pointing at the copies. Objects copied: those that are small or
+    /// mostly dead, and those holding a tree whose leaves are badly out of
+    /// order in storage. Content is unchanged; the old objects become
+    /// garbage once no reader uses the old checkpoint. `sizes`: object key
+    /// -> size in bytes. Returns (objects merged, pages copied, bytes copied).
     pub fn merge(&self, sizes: &HashMap<String, u64>) -> Result<(u64, u64, u64)> {
         let snap = self.latest();
         let Some(root) = snap.ckpt.clone() else { return Ok((0, 0, 0)) };
@@ -1337,23 +1459,49 @@ impl Database {
         let leaf_idx: Vec<usize> = (0..root.leaves.len()).filter(|i| root.leaves[*i].len > 0).collect();
         let leaves = par_map(leaf_idx.clone(), self.cfg.upload_threads, |i| self.load_leaf(&root.leaves[i]));
         let mut by_obj: HashMap<ObjRef, Vec<(u32, Loc)>> = HashMap::new();
+        let mut loc_of: Vec<Loc> = vec![Loc::ZERO; root.db_pages as usize + 1];
         for (i, leaf) in leaf_idx.iter().zip(leaves) {
             for (j, l) in leaf?.iter().enumerate() {
                 let p = *i as u32 * root.leaf_span + j as u32 + 1;
                 if !l.is_zero() && p <= root.db_pages {
                     by_obj.entry(l.obj).or_default().push((p, *l));
+                    loc_of[p as usize] = *l;
                 }
             }
         }
+        // The checkpoint alone (no log entries on top): its trees.
+        let base = Snapshot { version: root.r.version, page_size: root.page_size, db_pages: root.db_pages, ckpt: Some(root.clone()), delta: Default::default(), chain: 0 };
+        let (rank, trees) = self.tree_order(&base)?;
+        // Trees a scan would read in many small pieces: fewer than 3 in 4
+        // of their consecutive leaves are stored one after the other.
+        let mut disordered: std::collections::HashSet<ObjRef> = Default::default();
+        for t in &trees {
+            if t.len() < self.cfg.relayout_min_leaves.max(2) {
+                continue;
+            }
+            let adjacent = t
+                .windows(2)
+                .filter(|w| {
+                    let (a, b) = (loc_of[w[0] as usize], loc_of[w[1] as usize]);
+                    a.obj == b.obj && b.off >= a.off + a.len && b.off - (a.off + a.len) <= 64 << 10
+                })
+                .count();
+            if adjacent * 4 < (t.len() - 1) * 3 {
+                disordered.extend(t.iter().map(|p| loc_of[*p as usize]).filter(|l| !l.is_zero()).map(|l| l.obj));
+            }
+        }
         let mut cands: Vec<(u64, ObjRef, Vec<(u32, Loc)>)> = vec![];
+        let mut small = 0;
         for (obj, pages) in by_obj {
             let Some(size) = sizes.get(&self.key(&obj.key())).copied() else { continue };
             let live: u64 = pages.iter().map(|(_, l)| l.len as u64).sum();
-            if size < self.cfg.merge_below_bytes || live * 2 < size {
+            let small_or_dead = size < self.cfg.merge_below_bytes || live * 2 < size;
+            small += small_or_dead as usize;
+            if small_or_dead || disordered.contains(&obj) {
                 cands.push((size, obj, pages));
             }
         }
-        if cands.len() < self.cfg.merge_min_objects.max(2) {
+        if small < self.cfg.merge_min_objects.max(2) && disordered.is_empty() || cands.is_empty() {
             return Ok((0, 0, 0));
         }
         cands.sort_by_key(|c| c.0);
@@ -1401,7 +1549,8 @@ impl Database {
         for f in fetched {
             blobs.extend(f?);
         }
-        blobs.sort_by_key(|b| b.0);
+        // Tree order; pages in no tree (overflow, free) after, by number.
+        blobs.sort_by_key(|b| (rank.get(b.0 as usize).copied().unwrap_or(u32::MAX), b.0));
         // Pack into large objects.
         let mut groups: Vec<Vec<(u32, Vec<u8>)>> = vec![];
         let mut cur_len = 0usize;

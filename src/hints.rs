@@ -1,0 +1,301 @@
+//! Telling the read-ahead which trees a statement will scan, before it runs.
+//!
+//! The VFS only ever sees page reads; it never sees the query. But SQLite
+//! compiles each statement into a small program, and that program says
+//! which tables and indexes it opens (by the page number of their root) and
+//! whether it walks one from end to end (`Rewind` ... `Next`) or jumps to a
+//! key (`SeekGE`, `SeekRowid`, ...). `EXPLAIN` lists that program.
+//!
+//! So on every connection whose main database is a cloud-sqlite file, a
+//! trace callback runs when a statement starts. It reads the statement's
+//! program once (`EXPLAIN`, cached per statement text and schema version)
+//! and passes the full scans to the connection's file, whose read-ahead
+//! then streams those trees from the first page (see `readahead`).
+//!
+//! The EXPLAIN runs on a private read-only connection to the same database,
+//! never on the user's: running a statement on the user's connection would
+//! change what it reports (`changes()`, the last error), and statements in
+//! the middle of a transaction depend on those. The private connection is
+//! opened `immutable`: it takes no locks and ignores the WAL file, so it
+//! can never block the user (leaving WAL mode, checkpoints, writes). It
+//! reads the newest version, so it is reopened whenever the schema version
+//! it was opened at differs from the user's. A schema read across a commit
+//! can at worst make EXPLAIN fail or give a wrong hint, which changes what
+//! is fetched early, never a result. A statement it cannot prepare (one
+//! using the user connection's temporary tables or functions) gets no
+//! hints. Statements that cannot scan a table (`PRAGMA`, `BEGIN`, ...) are
+//! not looked at.
+//!
+//! Nothing here can change a result: a wrong or missing hint only changes
+//! what is fetched early. The callback is installed for every connection
+//! with an auto-extension; a connection that sets its own trace callback
+//! (`sqlite3_trace_v2`) replaces it, and loses only these hints.
+
+use crate::readahead::ScanHint;
+use libsqlite3_sys as ffi;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::sync::{Arc, Once};
+
+/// File-control operations answered only by cloud-sqlite database files.
+pub const FCNTL_PROBE: c_int = 0x434c_5100;
+pub const FCNTL_SCHEMA_COOKIE: c_int = 0x434c_5101;
+pub const FCNTL_SCANS: c_int = 0x434c_5102;
+
+/// Plans kept per connection.
+const MAX_PLANS: usize = 256;
+
+struct Ctx {
+    plans: HashMap<(String, u32), Arc<Vec<ScanHint>>>,
+    /// Private connection for EXPLAIN, and the schema version it read.
+    private: *mut ffi::sqlite3,
+    private_cookie: u32,
+}
+
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        self.close_private();
+    }
+}
+
+impl Ctx {
+    fn close_private(&mut self) {
+        if !self.private.is_null() {
+            unsafe { ffi::sqlite3_close(self.private) };
+            self.private = std::ptr::null_mut();
+        }
+    }
+}
+
+thread_local! {
+    /// Set while this thread opens a private connection: it gets no hook.
+    static OPENING_PRIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Register the auto-extension (once per process).
+pub fn install() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        ffi::sqlite3_auto_extension(Some(on_open));
+    });
+}
+
+fn main_c() -> &'static CStr {
+    c"main"
+}
+
+unsafe fn is_cloud(db: *mut ffi::sqlite3) -> bool {
+    unsafe { ffi::sqlite3_file_control(db, main_c().as_ptr(), FCNTL_PROBE, std::ptr::null_mut()) == ffi::SQLITE_OK }
+}
+
+unsafe extern "C" fn on_open(db: *mut ffi::sqlite3, _err: *mut *mut c_char, _api: *const ffi::sqlite3_api_routines) -> c_int {
+    unsafe {
+        if !OPENING_PRIVATE.get() && is_cloud(db) {
+            let ctx = Box::into_raw(Box::new(Ctx { plans: HashMap::new(), private: std::ptr::null_mut(), private_cookie: 0 }));
+            ffi::sqlite3_trace_v2(db, (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_CLOSE) as c_uint, Some(on_trace), ctx as *mut c_void);
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn on_trace(kind: c_uint, ctx: *mut c_void, p: *mut c_void, x: *mut c_void) -> c_int {
+    unsafe {
+        let ctx = ctx as *mut Ctx;
+        if kind == ffi::SQLITE_TRACE_CLOSE as c_uint {
+            drop(Box::from_raw(ctx));
+            return 0;
+        }
+        if kind != ffi::SQLITE_TRACE_STMT as c_uint || x.is_null() {
+            return 0;
+        }
+        let stmt = p as *mut ffi::sqlite3_stmt;
+        let db = ffi::sqlite3_db_handle(stmt);
+        let Ok(sql) = CStr::from_ptr(x as *const c_char).to_str() else { return 0 };
+        let head = sql.trim_start();
+        // Only statements that can scan a table. (Triggers are reported as
+        // a comment.)
+        let word: String = head.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_uppercase();
+        if !matches!(word.as_str(), "SELECT" | "WITH" | "VALUES" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "CREATE") {
+            return 0;
+        }
+        let mut cookie: u32 = 0;
+        if ffi::sqlite3_file_control(db, main_c().as_ptr(), FCNTL_SCHEMA_COOKIE, &mut cookie as *mut u32 as *mut c_void) != ffi::SQLITE_OK {
+            return 0;
+        }
+        let key = (sql.to_string(), cookie);
+        let plan = match (*ctx).plans.get(&key) {
+            Some(p) => p.clone(),
+            None => {
+                let c = &mut *ctx;
+                if !c.private.is_null() && c.private_cookie != cookie {
+                    c.close_private();
+                }
+                if c.private.is_null() {
+                    c.private = open_private(db);
+                    if c.private.is_null() {
+                        return 0;
+                    }
+                    let mut theirs: u32 = 0;
+                    ffi::sqlite3_file_control(c.private, main_c().as_ptr(), FCNTL_SCHEMA_COOKIE, &mut theirs as *mut u32 as *mut c_void);
+                    c.private_cookie = theirs;
+                }
+                // The private connection must have read the same schema.
+                if c.private_cookie != cookie {
+                    c.close_private();
+                    return 0;
+                }
+                let Some(plan) = explain(c.private, sql) else { return 0 };
+                let p = Arc::new(plan);
+                if (*ctx).plans.len() >= MAX_PLANS {
+                    (*ctx).plans.clear();
+                }
+                (*ctx).plans.insert(key, p.clone());
+                p
+            }
+        };
+        if !plan.is_empty() {
+            let v: &Vec<ScanHint> = &plan;
+            ffi::sqlite3_file_control(db, main_c().as_ptr(), FCNTL_SCANS, v as *const Vec<ScanHint> as *mut c_void);
+        }
+        0
+    }
+}
+
+/// A read-only connection to the same database through the same VFS.
+unsafe fn open_private(db: *mut ffi::sqlite3) -> *mut ffi::sqlite3 {
+    unsafe {
+        let mut vfs: *mut ffi::sqlite3_vfs = std::ptr::null_mut();
+        if ffi::sqlite3_file_control(db, main_c().as_ptr(), ffi::SQLITE_FCNTL_VFS_POINTER, &mut vfs as *mut _ as *mut c_void) != ffi::SQLITE_OK
+            || vfs.is_null()
+        {
+            return std::ptr::null_mut();
+        }
+        let name = ffi::sqlite3_db_filename(db, main_c().as_ptr());
+        if name.is_null() {
+            return std::ptr::null_mut();
+        }
+        // file:NAME?immutable=1 (NAME with URI special characters escaped).
+        let mut uri = String::from("file:");
+        for b in CStr::from_ptr(name).to_bytes() {
+            match b {
+                b'?' | b'#' | b'%' => uri.push_str(&format!("%{b:02X}")),
+                _ => uri.push(*b as char),
+            }
+        }
+        uri.push_str("?immutable=1");
+        let Ok(uri) = CString::new(uri) else { return std::ptr::null_mut() };
+        let mut p: *mut ffi::sqlite3 = std::ptr::null_mut();
+        OPENING_PRIVATE.set(true);
+        let rc = ffi::sqlite3_open_v2(uri.as_ptr(), &mut p, ffi::SQLITE_OPEN_READONLY | ffi::SQLITE_OPEN_NOMUTEX | ffi::SQLITE_OPEN_URI, (*vfs).zName);
+        OPENING_PRIVATE.set(false);
+        if rc != ffi::SQLITE_OK {
+            if !p.is_null() {
+                ffi::sqlite3_close(p);
+            }
+            return std::ptr::null_mut();
+        }
+        // Only its schema is ever read.
+        ffi::sqlite3_exec(p, c"PRAGMA cache_size = 16".as_ptr(), None, std::ptr::null_mut(), std::ptr::null_mut());
+        p
+    }
+}
+
+/// One instruction of a statement's program, as EXPLAIN lists it.
+pub struct Op {
+    pub opcode: String,
+    pub p1: i64,
+    pub p2: i64,
+    pub p3: i64,
+    pub p5: i64,
+}
+
+unsafe fn explain(db: *mut ffi::sqlite3, sql: &str) -> Option<Vec<ScanHint>> {
+    unsafe {
+        let q = CString::new(format!("EXPLAIN {sql}")).ok()?;
+        let mut stmt: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
+        if ffi::sqlite3_prepare_v2(db, q.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) != ffi::SQLITE_OK || stmt.is_null() {
+            if !stmt.is_null() {
+                ffi::sqlite3_finalize(stmt);
+            }
+            return None;
+        }
+        let mut ops = vec![];
+        while ffi::sqlite3_step(stmt) == ffi::SQLITE_ROW {
+            let t = ffi::sqlite3_column_text(stmt, 1);
+            if t.is_null() {
+                continue;
+            }
+            ops.push(Op {
+                opcode: CStr::from_ptr(t as *const c_char).to_string_lossy().into_owned(),
+                p1: ffi::sqlite3_column_int64(stmt, 2),
+                p2: ffi::sqlite3_column_int64(stmt, 3),
+                p3: ffi::sqlite3_column_int64(stmt, 4),
+                p5: ffi::sqlite3_column_int64(stmt, 6),
+            });
+        }
+        ffi::sqlite3_finalize(stmt);
+        Some(scans(&ops))
+    }
+}
+
+/// The trees a program walks from one end to the other. A cursor counts
+/// when it is opened on a tree of the main database, positioned at an end
+/// (`Rewind`, or `Last` for a reverse scan) and then stepped (`Next` or
+/// `Prev`), or counted whole (`Count`), and never sought to a key. In a
+/// program with a LIMIT (including the implicit LIMIT 1 of a scalar
+/// subquery) the hints are marked `limited`: it may stop after a few rows,
+/// so its read-ahead starts small and grows only as rows are read.
+pub fn scans(ops: &[Op]) -> Vec<ScanHint> {
+    const P2_IS_REGISTER: i64 = 0x02;
+    let mut root: HashMap<i64, u32> = HashMap::new();
+    let mut limited = false;
+    let (mut rewind, mut last, mut next, mut prev, mut count, mut sought) =
+        (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
+    for o in ops {
+        match o.opcode.as_str() {
+            "OpenRead" | "OpenWrite" if o.p3 == 0 && o.p5 & P2_IS_REGISTER == 0 && o.p2 > 0 => {
+                root.insert(o.p1, o.p2 as u32);
+            }
+            "Rewind" => {
+                rewind.insert(o.p1);
+            }
+            "Last" => {
+                last.insert(o.p1);
+            }
+            "Next" => {
+                next.insert(o.p1);
+            }
+            "Prev" => {
+                prev.insert(o.p1);
+            }
+            "Count" => {
+                count.insert(o.p1);
+            }
+            "DecrJumpZero" => limited = true,
+            op if op.starts_with("Seek") || op.starts_with("Idx") || matches!(op, "NotExists" | "NotFound" | "Found" | "NoConflict" | "DeferredSeek") => {
+                sought.insert(o.p1);
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    let mut roots: Vec<(&i64, &u32)> = root.iter().collect();
+    roots.sort();
+    for (cur, &r) in roots {
+        if sought.contains(cur) {
+            continue;
+        }
+        let fwd = (rewind.contains(cur) && next.contains(cur)) || count.contains(cur);
+        let rev = last.contains(cur) && prev.contains(cur);
+        if fwd || rev {
+            let h = ScanHint { root: r, reverse: !fwd, limited: false };
+            if !out.contains(&h) {
+                out.push(h);
+            }
+        }
+    }
+    for h in &mut out {
+        h.limited = limited;
+    }
+    out
+}
