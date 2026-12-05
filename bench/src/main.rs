@@ -14,10 +14,15 @@
 //!   duckdb-s3-parquet  DuckDB writing and reading Parquet files on S3
 //!   duckdb-s3-file     DuckDB reading its own database file from S3, read-only
 //!                      (uploads duckdb-local's file first)
+//!   stanchion-<x>      x = sqlite-local, cloud-local or cloud-s3, with the
+//!                      orders table stored column by column by the
+//!                      stanchion extension ($STANCHION: path of its library).
+//!                      Stanchion cannot update rows: the update tests are
+//!                      skipped.
 //!
 //! Environment: ROWS (default 1000000), DIR (work directory), S3_ENDPOINT,
 //! BUCKET (default csq), HTTPFS (path of DuckDB's httpfs extension file),
-//! LOOKUPS (point lookups to time, default 2000).
+//! LOOKUPS (point lookups to time, default 2000), STANCHION, SKIP_UPDATES.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -133,6 +138,8 @@ const RANGE: &str = "SELECT sum(price) FROM orders WHERE id BETWEEN $1 AND $1 + 
 
 struct Ctx {
     system: String,
+    /// Orders is a stanchion (column-oriented) table.
+    col: bool,
     rows: u64,
     dir: std::path::PathBuf,
     lookups: usize,
@@ -144,9 +151,30 @@ fn rand_ids(n: usize, max: u64, seed: u64) -> Vec<i64> {
     (0..n).map(|_| r.random_range(1..=max) as i64).collect()
 }
 
+/// Stanchion has no primary key: the sort key is its one index.
+const SCHEMA_COL: &str = "CREATE TABLE customers(id INTEGER PRIMARY KEY, region TEXT, segment TEXT);
+     CREATE VIRTUAL TABLE orders USING stanchion(id INTEGER NOT NULL, customer_id INTEGER NOT NULL, product_id INTEGER NOT NULL,
+       qty INTEGER NOT NULL, price FLOAT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, note TEXT NOT NULL, SORT KEY (id));";
+
+fn load_stanchion(c: &rusqlite::Connection) {
+    let lib = std::env::var("STANCHION").expect("STANCHION: path of libstanchion.so");
+    unsafe {
+        let _g = rusqlite::LoadExtensionGuard::new(c).unwrap();
+        c.load_extension(lib, None::<&str>).unwrap();
+    }
+}
+
+/// A SQLite connection, with stanchion loaded when the system uses it.
+fn lite(cx: &Ctx, c: rusqlite::Connection) -> Conn {
+    if cx.col {
+        load_stanchion(&c);
+    }
+    Conn::Lite(c)
+}
+
 fn writes(cx: &Ctx, c: &Conn, duck: bool) {
     let s = &cx.system;
-    c.batch(SCHEMA);
+    c.batch(if cx.col { SCHEMA_COL } else { SCHEMA });
     let t = Instant::now();
     c.batch(&format!("BEGIN; {} COMMIT;", load_sql(duck, cx.rows)));
     if duck {
@@ -163,6 +191,11 @@ fn writes(cx: &Ctx, c: &Conn, duck: bool) {
         );
     }
     emit(s, "small_inserts", ms(t.elapsed()) / n as f64, ",\"per\":\"commit\"");
+    // Stanchion cannot update rows. SKIP_UPDATES=1 leaves the others with
+    // the same data as stanchion, to compare query results.
+    if cx.col || std::env::var("SKIP_UPDATES").is_ok() {
+        return;
+    }
 
     let ids = rand_ids(n as usize, cx.rows, 7);
     let t = Instant::now();
@@ -244,7 +277,7 @@ fn duck_s3_setup(c: &duckdb::Connection) {
 /// cache does not count against this one.
 static MACHINES: std::sync::Mutex<Vec<Arc<cloudsqlite::CloudVfs>>> = std::sync::Mutex::new(Vec::new());
 
-fn cloud_open(store: Arc<dyn cloudsqlite::store::Store>, n: &std::sync::atomic::AtomicUsize) -> Conn {
+fn cloud_open(cx: &Ctx, store: Arc<dyn cloudsqlite::store::Store>, n: &std::sync::atomic::AtomicUsize) -> Conn {
     for m in MACHINES.lock().unwrap().drain(..) {
         m.forget("bench");
     }
@@ -259,7 +292,7 @@ fn cloud_open(store: Arc<dyn cloudsqlite::store::Store>, n: &std::sync::atomic::
     }
     MACHINES.lock().unwrap().push(cloudsqlite::register(&name, cfg).unwrap());
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
-    Conn::Lite(rusqlite::Connection::open_with_flags_and_vfs("bench", flags, name.as_str()).unwrap())
+    lite(cx, rusqlite::Connection::open_with_flags_and_vfs("bench", flags, name.as_str()).unwrap())
 }
 
 /// Every run writes under its own prefix in the bucket.
@@ -277,9 +310,12 @@ fn s3_store(prefix_bucket: &str) -> Arc<dyn cloudsqlite::store::Store> {
 }
 
 fn main() {
-    let system = std::env::args().nth(1).expect("system");
+    let arg = std::env::args().nth(1).expect("system");
+    let col = arg.starts_with("stanchion-");
+    let system = arg.trim_start_matches("stanchion-").to_string();
     let cx = Ctx {
-        system: std::env::var("LABEL").unwrap_or_else(|_| system.clone()),
+        system: std::env::var("LABEL").unwrap_or_else(|_| arg.clone()),
+        col,
         rows: env("ROWS", "1000000").parse().unwrap(),
         dir: env("DIR", "/tmp/bench").into(),
         lookups: env("LOOKUPS", "2000").parse().unwrap(),
@@ -289,13 +325,13 @@ fn main() {
     let size_mib;
     match system.as_str() {
         "sqlite-local" => {
-            let path = cx.dir.join("sqlite.db");
+            let path = cx.dir.join(if col { "stanchion.db" } else { "sqlite.db" });
             let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(cx.dir.join("sqlite.db-wal"));
+            let _ = std::fs::remove_file(path.with_extension("db-wal"));
             let open = || {
                 let c = rusqlite::Connection::open(&path).unwrap();
                 c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").unwrap();
-                Conn::Lite(c)
+                lite(&cx, c)
             };
             writes(&cx, &open(), false);
             open().batch("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -328,10 +364,10 @@ fn main() {
                 s3_store(&env("BUCKET", "csq"))
             };
             // A fresh database name per run, so S3 runs do not see old data.
-            writes(&cx, &cloud_open(store.clone(), &n), false);
+            writes(&cx, &cloud_open(&cx, store.clone(), &n), false);
             let bytes: u64 = store.list(&format!("{}bench/", run_prefix()), None).unwrap().iter().map(|m| m.size).sum();
             size_mib = bytes as f64 / 1048576.0;
-            reads(&cx, &|| cloud_open(store.clone(), &n));
+            reads(&cx, &|| cloud_open(&cx, store.clone(), &n));
         }
         "duckdb-s3-parquet" => {
             let bucket = env("BUCKET", "csq");

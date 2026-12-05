@@ -141,14 +141,15 @@ pub fn register(name: &str, imp: Arc<dyn VfsImpl>, make_default: bool) -> Result
             xDelete: Some(x_delete),
             xAccess: Some(x_access),
             xFullPathname: Some(x_full_pathname),
-            xDlOpen: None,
-            xDlError: None,
-            xDlSym: None,
-            xDlClose: None,
+            // Loading an extension goes through the connection's VFS.
+            xDlOpen: Some(x_dl_open),
+            xDlError: Some(x_dl_error),
+            xDlSym: Some(x_dl_sym),
+            xDlClose: Some(x_dl_close),
             xRandomness: Some(x_randomness),
             xSleep: Some(x_sleep),
             xCurrentTime: Some(x_current_time),
-            xGetLastError: None,
+            xGetLastError: Some(x_get_last_error),
             xCurrentTimeInt64: Some(x_current_time_int64),
             xSetSystemCall: None,
             xGetSystemCall: None,
@@ -255,6 +256,52 @@ unsafe extern "C" fn x_full_pathname(
     })
 }
 
+// Not about files: passed to the default VFS, which may leave any of them
+// out (SQLITE_OMIT_LOAD_EXTENSION, for one).
+unsafe extern "C" fn x_dl_open(vfs: *mut ffi::sqlite3_vfs, path: *const c_char) -> *mut c_void {
+    unsafe {
+        let d = app(vfs).default_vfs;
+        match (*d).xDlOpen {
+            Some(f) => f(d, path),
+            None => ptr::null_mut(),
+        }
+    }
+}
+unsafe extern "C" fn x_dl_error(vfs: *mut ffi::sqlite3_vfs, n: c_int, out: *mut c_char) {
+    unsafe {
+        let d = app(vfs).default_vfs;
+        match (*d).xDlError {
+            Some(f) => f(d, n, out),
+            None if n > 0 => *out = 0,
+            None => {}
+        }
+    }
+}
+/// The symbol's address, typed as the bindings type it (only passed through).
+type DlSymbol = unsafe extern "C" fn(*mut ffi::sqlite3_vfs, *mut c_void, *const c_char);
+unsafe extern "C" fn x_dl_sym(vfs: *mut ffi::sqlite3_vfs, h: *mut c_void, sym: *const c_char) -> Option<DlSymbol> {
+    unsafe {
+        let d = app(vfs).default_vfs;
+        (*d).xDlSym.and_then(|f| f(d, h, sym))
+    }
+}
+unsafe extern "C" fn x_dl_close(vfs: *mut ffi::sqlite3_vfs, h: *mut c_void) {
+    unsafe {
+        let d = app(vfs).default_vfs;
+        if let Some(f) = (*d).xDlClose {
+            f(d, h)
+        }
+    }
+}
+unsafe extern "C" fn x_get_last_error(vfs: *mut ffi::sqlite3_vfs, n: c_int, out: *mut c_char) -> c_int {
+    unsafe {
+        let d = app(vfs).default_vfs;
+        match (*d).xGetLastError {
+            Some(f) => f(d, n, out),
+            None => 0,
+        }
+    }
+}
 unsafe extern "C" fn x_randomness(vfs: *mut ffi::sqlite3_vfs, n: c_int, out: *mut c_char) -> c_int {
     unsafe {
         let d = app(vfs).default_vfs;

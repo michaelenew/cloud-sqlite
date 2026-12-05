@@ -100,3 +100,17 @@ fn in_doubt_commit_that_landed_is_seen_after_refresh() {
     let n: i64 = other.open("d").query_row("SELECT sum(x) FROM t", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 6);
 }
+
+/// Extensions are loaded through the connection's VFS. A load that fails
+/// must report the failure (this used to crash on a missing VFS method).
+#[test]
+fn extension_loading_goes_through_the_default_vfs() {
+    let a = Machine::new(mem(), |_| {});
+    let c = a.open("ext");
+    let err = unsafe {
+        let _g = rusqlite::LoadExtensionGuard::new(&c).unwrap();
+        c.load_extension("/nonexistent/libnothing", None::<&str>).unwrap_err()
+    };
+    assert!(err.to_string().contains("libnothing"), "unexpected error: {err}");
+    c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);").unwrap();
+}
