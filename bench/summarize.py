@@ -34,6 +34,10 @@ NAMES = {
     "cloud-s3-localtemp-cache512": "cloud-sqlite, temp on local disk + 512 MB cache",
     "duckdb-s3-parquet": "DuckDB on Parquet files",
     "duckdb-s3-file": "DuckDB on its own file (read-only)",
+    "stanchion-sqlite-local": "Stock SQLite + stanchion",
+    "stanchion-cloud-local": "cloud-sqlite + stanchion",
+    "stanchion-cloud-s3": "cloud-sqlite + stanchion, defaults",
+    "stanchion-cloud-s3-localtemp-cache512": "cloud-sqlite + stanchion, temp on local disk + 512 MB cache",
 }
 
 def table(systems, tests):
@@ -64,7 +68,17 @@ TESTS = [
     ("stored_size", "Stored size"),
     ("peak_memory", "Peak process memory"),
 ]
-local = [s for s in order if s.endswith("-local")]
+local = [s for s in order if s.endswith("-local") and not s.startswith("stanchion-")]
 remote = [s for s in ["cloud-s3", "cloud-s3-cache512", "cloud-s3-localtemp", "cloud-s3-localtemp-cache512", "duckdb-s3-parquet", "duckdb-s3-file"] if s in order]
-print("### Local disk\n"); table(local, TESTS)
-print("### Object storage (S3 API, 20 ms per request)\n"); table(remote, TESTS)
+if local:
+    print("### Local disk\n"); table(local, TESTS)
+if remote:
+    print("### Object storage (S3 API, 20 ms per request)\n"); table(remote, TESTS)
+# Stanchion beside the same engine without it (it cannot update rows).
+col_local = [s for s in ["sqlite-local", "stanchion-sqlite-local", "cloud-local", "stanchion-cloud-local"] if s in order]
+col_remote = [s for s in ["cloud-s3", "stanchion-cloud-s3", "cloud-s3-localtemp-cache512", "stanchion-cloud-s3-localtemp-cache512"] if s in order]
+col_tests = [t for t in TESTS if t[0] not in ("small_updates", "bulk_update_10pct")]
+if any(s.startswith("stanchion-") for s in col_local):
+    print("### Stanchion, local disk\n"); table(col_local, col_tests)
+if any(s.startswith("stanchion-") for s in col_remote):
+    print("### Stanchion, object storage (S3 API, 20 ms per request)\n"); table(col_remote, col_tests)

@@ -35,6 +35,10 @@ about 30% as noise.
   and cloud-sqlite, including cloud-sqlite into the bucket, because it
   uploads in parallel while the transaction runs. DuckDB's load-and-export
   to Parquet in the bucket took 1.85 s.
+- **A column-store extension for SQLite (stanchion) did not help.** It runs
+  on cloud-sqlite unchanged and gives correct answers, but it was slower
+  than a plain table on almost every test, and 4-7x slower on a first read
+  from the bucket. See "Column storage inside SQLite: stanchion".
 
 ## What was measured
 
@@ -153,6 +157,105 @@ itself 80% of RAM.
 - One data shape, one machine size, single runs against the bucket.
 - cloud-sqlite's local-directory store does not flush to disk.
 
+## Column storage inside SQLite: stanchion
+
+[Stanchion](https://github.com/dgllghr/stanchion) is a SQLite extension
+that stores a table column by column. It is a "virtual table": SQLite asks
+the extension for rows instead of reading its own format, and stanchion
+keeps the columns as compressed blobs inside ordinary SQLite tables. So it
+works on cloud-sqlite with no changes, transactions included. It is alpha
+software (its author says not to use it in production) and its last change
+was in March 2024.
+
+**Setup.** The orders table was made a stanchion table sorted by `id` (its
+only index; stanchion has no primary keys), customers stayed a normal
+table. Stanchion cannot update or delete rows, so the two update tests were
+skipped; the other columns in these tables ran them, which leaves their
+data 10% different in price. With updates skipped in stock SQLite as well,
+all four query results matched stanchion's exactly, on every system.
+
+Building it took two changes: its code targets a Zig compiler version that
+no longer exists, so one built-in (`@fieldParentPtr`) was ported to Zig
+0.12 (`bench/stanchion-zig-0.12.patch`; stanchion's unit and
+integration tests pass after the port). And
+cloud-sqlite crashed when loading *any* extension, because SQLite loads
+extensions through the connection's VFS and cloud-sqlite left those
+functions empty. That is now fixed and tested.
+
+### Stanchion, local disk
+
+| | Stock SQLite | Stock SQLite + stanchion | cloud-sqlite | cloud-sqlite + stanchion |
+|---|---|---|---|---|
+| Bulk load, 1M orders + 50k customers, one transaction | 881 ms | 2.92 s | 654 ms | 2.64 s |
+| Small transaction: insert one row and commit | 143 µs | 19 ms | 287 µs | 18 ms |
+| Point lookup by key, nothing cached | 9 µs | 363 µs | 1.4 ms | 2.4 ms |
+| Point lookup by key, cached | 2 µs | 269 µs | 3 µs | 316 µs |
+| Sum over 1,000 consecutive keys | 54 µs | 584 µs | 126 µs | 760 µs |
+| GROUP BY over all rows, first run | 279 ms | 359 ms | 367 ms | 421 ms |
+| GROUP BY over all rows, repeated | 278 ms | 361 ms | 337 ms | 375 ms |
+| Filter on a non-indexed column, first run | 40 ms | 38 ms | 113 ms | 71 ms |
+| Filter on a non-indexed column, repeated | 40 ms | 37 ms | 90 ms | 40 ms |
+| Join + GROUP BY + top 10, first run | 485 ms | 513 ms | 586 ms | 685 ms |
+| Join + GROUP BY + top 10, repeated | 486 ms | 521 ms | 533 ms | 605 ms |
+| Stored size | 78 MiB | 158 MiB | 64 MiB | 54 MiB |
+| Peak process memory | 15 MiB | 16 MiB | 297 MiB | 188 MiB |
+
+### Stanchion, object storage (S3 API, 20 ms per request)
+
+| | cloud-sqlite, defaults | cloud-sqlite + stanchion, defaults | cloud-sqlite, temp on local disk + 512 MB cache | cloud-sqlite + stanchion, temp on local disk + 512 MB cache |
+|---|---|---|---|---|
+| Bulk load, 1M orders + 50k customers, one transaction | 782 ms | 17.78 s | 755 ms | 2.74 s |
+| Small transaction: insert one row and commit | 26 ms | 44 ms | 25 ms | 43 ms |
+| Point lookup by key, nothing cached | 106 ms | 107 ms | 120 ms | 107 ms |
+| Point lookup by key, cached | 5 µs | 300 µs | 4 µs | 330 µs |
+| Sum over 1,000 consecutive keys | 11 ms | 606 µs | 12 ms | 592 µs |
+| GROUP BY over all rows, first run | 5.94 s | 12.81 s | 1.10 s | 8.01 s |
+| GROUP BY over all rows, repeated | 5.47 s | 5.12 s | 274 ms | 428 ms |
+| Filter on a non-indexed column, first run | 935 ms | 5.13 s | 765 ms | 5.04 s |
+| Filter on a non-indexed column, repeated | 414 ms | 55 ms | 35 ms | 39 ms |
+| Join + GROUP BY + top 10, first run | 6.12 s | 10.86 s | 1.34 s | 5.89 s |
+| Join + GROUP BY + top 10, repeated | 5.74 s | 5.46 s | 474 ms | 569 ms |
+| Stored size | 67 MiB | 54 MiB | 64 MiB | 54 MiB |
+| Peak process memory | 333 MiB | 197 MiB | 342 MiB | 242 MiB |
+
+**What happened.**
+
+- **Locally, no gain.** Stock SQLite with and without stanchion are within
+  30% on the analytic queries, except the filter on one column, which is
+  the same speed. SQLite's query engine still handles one row at a time,
+  so a column layout only saves reading unneeded columns, and at 64 MiB
+  the whole table fits in the operating system's file cache anyway.
+- **Everything row-shaped got 6-130x slower.** A cached lookup by key went
+  from 2-5 µs to 0.3 ms: stanchion has to unpack a column chunk to return
+  one row. Committing one inserted row went from 0.15-0.3 ms to 18-19 ms
+  locally (44 ms against the bucket), and the bulk load from 0.7-0.9 s to
+  2.6-2.9 s.
+- **First reads from the bucket got 4-7x slower.** The first GROUP BY took
+  8 s against 1.1 s for the plain table (same settings), the filter 5 s
+  against 0.8 s, the join 5.9 s against 1.3 s. Stanchion stores the table as 100 groups of 10,000 rows,
+  each column of each group one blob of about 77 KB. 8 s is about 400
+  requests of 20 ms one after another, which fits stanchion reading the
+  column blobs one at a time; a plain table scan lets cloud-sqlite fetch
+  ahead in parallel. This is inferred from the timings, not traced.
+- **Repeated queries with a large cache are close to a plain table**
+  (39 ms vs 35 ms for the filter, 428 ms vs 274 ms for the GROUP BY).
+- **Storage: 16% smaller in the bucket (54 vs 64 MiB).** Stanchion does not
+  yet compress with a general-purpose compressor such as zstd. The local
+  file was 158 MiB because 57% of it was free pages, left behind when
+  stanchion moves rows from its holding table into column blobs; SQLite
+  reuses those pages but does not shrink the file without `VACUUM`.
+- **With default settings, the bulk load took 18 s** instead of 2.7 s,
+  because temporary storage went to the bucket: the same cost described
+  under "Recommendations".
+
+**Conclusion.** A column layout bolted onto SQLite does not deliver
+DuckDB-like speed: the gain DuckDB shows comes mostly from processing
+whole columns at a time on several cores, which SQLite's engine does not
+do. For analytics, exporting to Parquet and querying with DuckDB remains
+the better route. If cloud-sqlite ever wants column storage of its own,
+reading column chunks in parallel (rather than one after another) would
+matter more than the layout itself.
+
 ## Recommendations for cloud-sqlite
 
 1. **Default temporary files to local disk when the machine has one**, and
@@ -179,6 +282,11 @@ cd bench && cargo build --release
 ROWS=1000000 DIR=/tmp/bench ./run.sh                       # appends to results.jsonl
 SCRATCH_DIR=/tmp/scratch CACHE_MB=512 LABEL=cloud-s3-localtemp-cache512 SYSTEMS=cloud-s3 ./run.sh
 python3 summarize.py results.jsonl                         # the tables above
+# stanchion (commit 8611236): git apply bench/stanchion-zig-0.12.patch, then
+# zig build ext -Doptimize=ReleaseFast with Zig 0.12.0, then
+export STANCHION=/path/to/libstanchion.so
+SYSTEMS="stanchion-sqlite-local stanchion-cloud-local stanchion-cloud-s3" ./run.sh
+SKIP_UPDATES=1 LABEL=sqlite-local-noupdates SYSTEMS=sqlite-local ./run.sh  # result check
 ```
 
 Raw results of the runs above: `bench/results/`.

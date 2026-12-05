@@ -1,0 +1,145 @@
+diff --git a/src/sqlite3/vtab.zig b/src/sqlite3/vtab.zig
+index c266569..0e9514b 100644
+--- a/src/sqlite3/vtab.zig
++++ b/src/sqlite3/vtab.zig
+@@ -110,7 +110,7 @@ const ArenaPool = struct {
+     fn giveBack(self: *ArenaPool, arena: *heap.ArenaAllocator) void {
+         // TODO make the retained capacity limit configurable
+         _ = arena.reset(.{ .retain_with_limit = 4000 });
+-        const node = @fieldParentPtr(FreeList.Node, "data", arena);
++        const node = @as(*FreeList.Node, @fieldParentPtr("data", arena));
+         self.arenas.append(node);
+     }
+ };
+@@ -354,7 +354,7 @@ pub fn VirtualTable(comptime Table: type) type {
+         cursor: Table.Cursor,
+ 
+         fn vtabState(self: @This()) *State {
+-            return @fieldParentPtr(State, "vtab", self.vtab_cursor.pVtab);
++            return @as(*State, @ptrCast(@as(*allowzero State, @fieldParentPtr("vtab", self.vtab_cursor.pVtab))));
+         }
+ 
+         fn cbCtx(self: *@This()) !CallbackContext {
+@@ -432,7 +432,7 @@ pub fn VirtualTable(comptime Table: type) type {
+         }
+ 
+         fn xDestroy(vtab: [*c]c.sqlite3_vtab) callconv(.C) c_int {
+-            const state = @fieldParentPtr(State, "vtab", vtab);
++            const state = @as(*State, @ptrCast(@as(*allowzero State, @fieldParentPtr("vtab", vtab))));
+ 
+             {
+                 // Ensure the cb_ctx is reclaimed before the rest of the cleanup happens
+@@ -464,7 +464,7 @@ pub fn VirtualTable(comptime Table: type) type {
+             argv: [*c]?*c.sqlite3_value,
+             row_id_ptr: [*c]c.sqlite3_int64,
+         ) callconv(.C) c_int {
+-            const state = @fieldParentPtr(State, "vtab", vtab);
++            const state = @as(*State, @ptrCast(@as(*allowzero State, @fieldParentPtr("vtab", vtab))));
+             var cb_ctx = state.cbCtx() catch {
+                 state.setErrorMsg("failed to allocate arena for callback context. out of memory");
+                 return c.SQLITE_ERROR;
+@@ -497,7 +497,7 @@ pub fn VirtualTable(comptime Table: type) type {
+         }
+ 
+         fn xCommit(vtab: [*c]c.sqlite3_vtab) callconv(.C) c_int {
+-            const state = @fieldParentPtr(State, "vtab", vtab);
++            const state = @as(*State, @ptrCast(@as(*allowzero State, @fieldParentPtr("vtab", vtab))));
+             var cb_ctx = state.cbCtx() catch {
+                 state.setErrorMsg("failed to allocate arena for callback context. out of memory");
+                 return c.SQLITE_ERROR;
+@@ -540,7 +540,7 @@ pub fn VirtualTable(comptime Table: type) type {
+             args: anytype,
+             vtab: [*c]c.sqlite3_vtab,
+         ) c_int {
+-            const state = @fieldParentPtr(State, "vtab", vtab);
++            const state = @as(*State, @ptrCast(@as(*allowzero State, @fieldParentPtr("vtab", vtab))));
+             var cb_ctx = state.cbCtx() catch {
+                 state.setErrorMsg("failed to allocate arena for callback context. out of memory");
+                 return c.SQLITE_ERROR;
+@@ -561,7 +561,7 @@ pub fn VirtualTable(comptime Table: type) type {
+ 
+     const Renamable = struct {
+         fn xRename(vtab: [*c]c.sqlite3_vtab, new_name: [*c]const u8) callconv(.C) c_int {
+-            const state = @fieldParentPtr(State, "vtab", vtab);
++            const state = @as(*State, @ptrCast(@as(*allowzero State, @fieldParentPtr("vtab", vtab))));
+             var cb_ctx = state.cbCtx() catch {
+                 state.setErrorMsg("failed to allocate arena for callback context. out of memory");
+                 return c.SQLITE_ERROR;
+@@ -692,7 +692,7 @@ pub fn VirtualTable(comptime Table: type) type {
+         }
+ 
+         fn xDisconnect(vtab: [*c]c.sqlite3_vtab) callconv(.C) c_int {
+-            const state = @fieldParentPtr(State, "vtab", vtab);
++            const state = @as(*State, @ptrCast(@as(*allowzero State, @fieldParentPtr("vtab", vtab))));
+ 
+             state.table.disconnect();
+             state.arena_pool.deinit();
+@@ -705,7 +705,7 @@ pub fn VirtualTable(comptime Table: type) type {
+             vtab: [*c]c.sqlite3_vtab,
+             index_info_ptr: [*c]c.sqlite3_index_info,
+         ) callconv(.C) c_int {
+-            const state = @fieldParentPtr(State, "vtab", vtab);
++            const state = @as(*State, @ptrCast(@as(*allowzero State, @fieldParentPtr("vtab", vtab))));
+             var cb_ctx = state.cbCtx() catch {
+                 state.setErrorMsg("failed to allocate arena for callback context. out of memory");
+                 return c.SQLITE_ERROR;
+@@ -731,7 +731,7 @@ pub fn VirtualTable(comptime Table: type) type {
+             vtab: [*c]c.sqlite3_vtab,
+             vtab_cursor: [*c][*c]c.sqlite3_vtab_cursor,
+         ) callconv(.C) c_int {
+-            const state = @fieldParentPtr(State, "vtab", vtab);
++            const state = @as(*State, @ptrCast(@as(*allowzero State, @fieldParentPtr("vtab", vtab))));
+             var cb_ctx = state.cbCtx() catch {
+                 state.setErrorMsg("failed to allocate arena for callback context. out of memory");
+                 return c.SQLITE_ERROR;
+@@ -772,7 +772,7 @@ pub fn VirtualTable(comptime Table: type) type {
+             const index_id_str = if (idx_str == null) "" else mem.sliceTo(idx_str, 0);
+             const filter_args = FilterArgs{ .values = argv, .values_len = @intCast(argc) };
+ 
+-            const state = @fieldParentPtr(CursorState, "vtab_cursor", vtab_cursor);
++            const state = @as(*CursorState, @ptrCast(@as(*allowzero CursorState, @fieldParentPtr("vtab_cursor", vtab_cursor))));
+             var cb_ctx = state.cbCtx() catch {
+                 state.vtabState().setErrorMsg(
+                     "failed to allocate arena for callback context. out of memory",
+@@ -791,12 +791,12 @@ pub fn VirtualTable(comptime Table: type) type {
+         }
+ 
+         fn xEof(vtab_cursor: [*c]c.sqlite3_vtab_cursor) callconv(.C) c_int {
+-            const state = @fieldParentPtr(CursorState, "vtab_cursor", vtab_cursor);
++            const state = @as(*CursorState, @ptrCast(@as(*allowzero CursorState, @fieldParentPtr("vtab_cursor", vtab_cursor))));
+             return @intFromBool(state.cursor.eof());
+         }
+ 
+         fn xNext(vtab_cursor: [*c]c.sqlite3_vtab_cursor) callconv(.C) c_int {
+-            const state = @fieldParentPtr(CursorState, "vtab_cursor", vtab_cursor);
++            const state = @as(*CursorState, @ptrCast(@as(*allowzero CursorState, @fieldParentPtr("vtab_cursor", vtab_cursor))));
+             state.cursor.next() catch {
+                 state.vtabState().setErrorMsg("error in next on vtab cursor");
+                 return c.SQLITE_ERROR;
+@@ -809,7 +809,7 @@ pub fn VirtualTable(comptime Table: type) type {
+             ctx: ?*c.sqlite3_context,
+             n: c_int,
+         ) callconv(.C) c_int {
+-            const state = @fieldParentPtr(CursorState, "vtab_cursor", vtab_cursor);
++            const state = @as(*CursorState, @ptrCast(@as(*allowzero CursorState, @fieldParentPtr("vtab_cursor", vtab_cursor))));
+             const result = Result{ .ctx = ctx };
+             state.cursor.column(result, @intCast(n)) catch {
+                 state.vtabState().setErrorMsg("error fetching column value from vtab cursor");
+@@ -822,7 +822,7 @@ pub fn VirtualTable(comptime Table: type) type {
+             vtab_cursor: [*c]c.sqlite3_vtab_cursor,
+             rowid_ptr: [*c]c.sqlite3_int64,
+         ) callconv(.C) c_int {
+-            const state = @fieldParentPtr(CursorState, "vtab_cursor", vtab_cursor);
++            const state = @as(*CursorState, @ptrCast(@as(*allowzero CursorState, @fieldParentPtr("vtab_cursor", vtab_cursor))));
+             rowid_ptr.* = state.cursor.rowid() catch {
+                 state.vtabState().setErrorMsg("error fetching rowid value from vtab cursor");
+                 return c.SQLITE_ERROR;
+@@ -831,7 +831,7 @@ pub fn VirtualTable(comptime Table: type) type {
+         }
+ 
+         fn xClose(vtab_cursor: [*c]c.sqlite3_vtab_cursor) callconv(.C) c_int {
+-            var cursor_state = @fieldParentPtr(CursorState, "vtab_cursor", vtab_cursor);
++            var cursor_state = @as(*CursorState, @ptrCast(@as(*allowzero CursorState, @fieldParentPtr("vtab_cursor", vtab_cursor))));
+             cursor_state.cursor.deinit();
+             cursor_state.allocator.destroy(cursor_state);
+             return c.SQLITE_OK;
