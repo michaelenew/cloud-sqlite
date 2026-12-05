@@ -135,8 +135,10 @@ fn database_far_larger_than_memory() {
 
 fn dir_size(p: &std::path::Path) -> u64 {
     let mut n = 0;
-    for e in std::fs::read_dir(p).unwrap().flatten() {
-        let m = e.metadata().unwrap();
+    // Background garbage collection may delete files while we walk.
+    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+    for e in rd.flatten() {
+        let Ok(m) = e.metadata() else { continue };
         n += if m.is_dir() { dir_size(&e.path()) } else { m.len() };
     }
     n

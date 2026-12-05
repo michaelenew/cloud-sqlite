@@ -65,6 +65,13 @@ pub struct Config {
     /// A record not rewritten for this long belongs to a machine that is
     /// gone; it stops protecting anything.
     pub reader_lease: Duration,
+    /// Garbage collection merges live pages out of objects smaller than
+    /// this (or less than half live) into large sorted ones. 0: never.
+    pub merge_below_bytes: u64,
+    /// At most this many bytes of pages are copied per collection.
+    pub merge_budget_bytes: u64,
+    /// Merge only when at least this many objects qualify.
+    pub merge_min_objects: usize,
     /// Run garbage collection in the background after every this many
     /// checkpoints written by this machine; 0 turns automatic runs off.
     pub gc_every_checkpoints: u32,
@@ -98,6 +105,9 @@ impl Config {
             gc_grace: Duration::from_secs(15 * 60),
             tracker_interval: Duration::from_secs(15),
             reader_lease: Duration::from_secs(5 * 60),
+            merge_below_bytes: 4 << 20,
+            merge_budget_bytes: 64 << 20,
+            merge_min_objects: 8,
             gc_every_checkpoints: 16,
             idle_recheck: Duration::from_secs(30),
         }
@@ -196,6 +206,7 @@ pub struct DbStats {
     /// Pages brought in by sequential-scan prefetch.
     pub prefetched_pages: AtomicU64,
     pub gc_runs: AtomicU64,
+    pub merges: AtomicU64,
 }
 
 /// What one garbage collection run did.
@@ -211,6 +222,10 @@ pub struct GcReport {
     pub expired_readers: u64,
     /// Nothing was collected: a machine was starting up.
     pub skipped: bool,
+    /// Objects whose live pages were merged into larger ones this run.
+    pub merged_objects: u64,
+    pub merged_pages: u64,
+    pub merged_bytes: u64,
 }
 
 struct DbState {
@@ -381,7 +396,8 @@ impl Database {
 
     /// Register `snap` as in use until the returned value is dropped.
     pub fn pin(&self, snap: Arc<Snapshot>) -> Pinned {
-        let g = crate::tracker::PinGuard::new(&self.usage, snap.version, snap.ckpt_ref().version);
+        let c = snap.ckpt_ref();
+        let g = crate::tracker::PinGuard::new(&self.usage, snap.version, (c.version, c.id));
         Pinned { snap, _guard: g }
     }
 
@@ -412,11 +428,17 @@ impl Database {
             v = v.min(pv);
             c = c.min(pc);
         }
+        let mut ckpts = self.usage.pinned_ckpts();
+        let lc = l.ckpt_ref();
+        ckpts.push((lc.version, lc.id));
+        ckpts.sort_unstable();
+        ckpts.dedup();
         crate::tracker::Record {
             // Version 0 is the empty database: it needs nothing.
             oldest_version: if v == 0 { u64::MAX } else { v },
             oldest_ckpt: c,
             write_txn_age_ms: self.usage.oldest_txn_age_ms(),
+            ckpts,
         }
     }
 
@@ -987,7 +1009,9 @@ impl Database {
                 }
             }
         }
-        let mut snap = base.apply(&resolved);
+        // Same version, same content: prefer the latest snapshot, whose
+        // checkpoint may have been replaced by a merged one meanwhile.
+        let mut snap = if st.latest.version == base.version { st.latest.apply(&resolved) } else { base.apply(&resolved) };
         if st.latest.version != base.version {
             // Someone in this process moved on without us: impossible under
             // the lock protocol, but never install an older state.
@@ -1122,6 +1146,14 @@ impl Database {
         let lease = self.cfg.reader_lease.as_millis() as u64;
         let mut reader_v = latest.version;
         let mut reader_c = u64::MAX;
+        // Checkpoints someone names: live machines, the hint, ourselves, and
+        // (below) every retained log entry.
+        let mut named: std::collections::HashSet<(u64, u64)> = Default::default();
+        let own = self.latest().ckpt_ref();
+        named.insert((own.version, own.id));
+        if let Some((_, Some(h))) = self.read_hint()? {
+            named.insert((h.version, h.id));
+        }
         // Unreferenced objects newer than this may belong to a transaction
         // in progress somewhere.
         let mut keep_since = now.saturating_sub(self.cfg.gc_grace.as_millis() as u64);
@@ -1148,6 +1180,7 @@ impl Database {
             }
             reader_v = reader_v.min(r.oldest_version);
             reader_c = reader_c.min(r.oldest_ckpt);
+            named.extend(r.ckpts.iter().copied());
             if let Some(age) = r.write_txn_age_ms {
                 // Generous: a minute of slack for upload timestamps.
                 keep_since = keep_since.min(m.modified_ms.saturating_sub(age + 60_000));
@@ -1179,6 +1212,20 @@ impl Database {
         rep.oldest_version_kept = vmin;
         rep.oldest_checkpoint_kept = cmin;
 
+        if self.cfg.merge_below_bytes > 0 {
+            let mut sizes: HashMap<String, u64> = logs.iter().map(|m| (m.key.clone(), m.size)).collect();
+            sizes.extend(self.store.list(&self.key("seg/"), None)?.into_iter().map(|m| (m.key, m.size)));
+            match self.merge(&sizes) {
+                Ok((objects, pages, bytes)) => {
+                    rep.merged_objects = objects;
+                    rep.merged_pages = pages;
+                    rep.merged_bytes = bytes;
+                }
+                // Merging is an optimisation: a failure leaves things as they were.
+                Err(e) => log::warn!("{}: merge stopped: {e}", self.name),
+            }
+        }
+
         let mut live: std::collections::HashSet<String> = Default::default();
         let mark = |l: &Loc, live: &mut std::collections::HashSet<String>| {
             if !l.is_zero() && l.obj != ObjRef::SELF_ {
@@ -1195,6 +1242,9 @@ impl Database {
                 Err(e) => return Err(e),
             };
             live.insert(self.key(&format::log_key(h.version)));
+            if h.version >= vmin {
+                named.insert((h.ckpt.version, h.ckpt.id));
+            }
             for (_, l) in &h.delta {
                 mark(l, &mut live);
             }
@@ -1206,7 +1256,15 @@ impl Database {
         for m in &ckpts {
             let name = m.key.rsplit('/').next().unwrap_or("");
             let v: Option<u64> = name.split('-').next().and_then(|x| x.parse().ok());
-            if v.is_some_and(|v| v >= cmin) {
+            let id: Option<u64> = name.split('-').nth(1).and_then(|x| u64::from_str_radix(x, 16).ok());
+            // Newer than the oldest in use: kept. At (or below) it: only the
+            // ones somebody names; a checkpoint replaced by a merged one of
+            // the same version goes.
+            let keep = match (v, id) {
+                (Some(v), Some(id)) => v > cmin || named.contains(&(v, id)),
+                _ => true,
+            };
+            if keep {
                 live.insert(m.key.clone());
                 let root = CkptRoot::decode(&self.store.get(&m.key)?)?;
                 for l in root.leaves.iter().filter(|l| l.len > 0) {
@@ -1259,6 +1317,150 @@ impl Database {
         }
         self.stats.gc_runs.fetch_add(1, Relaxed);
         Ok(rep)
+    }
+
+    /// Copy the live pages of small or mostly-dead objects that the newest
+    /// checkpoint points at into large objects sorted by page number, then
+    /// write a checkpoint of the same version pointing at the copies.
+    /// Content is unchanged; the old objects become garbage once no reader
+    /// uses the old checkpoint. `sizes`: object key -> size in bytes.
+    /// Returns (objects merged, pages copied, bytes copied).
+    pub fn merge(&self, sizes: &HashMap<String, u64>) -> Result<(u64, u64, u64)> {
+        let snap = self.latest();
+        let Some(root) = snap.ckpt.clone() else { return Ok((0, 0, 0)) };
+        // Every page the checkpoint maps, grouped by the object holding it.
+        let leaf_idx: Vec<usize> = (0..root.leaves.len()).filter(|i| root.leaves[*i].len > 0).collect();
+        let leaves = par_map(leaf_idx.clone(), self.cfg.upload_threads, |i| self.load_leaf(&root.leaves[i]));
+        let mut by_obj: HashMap<ObjRef, Vec<(u32, Loc)>> = HashMap::new();
+        for (i, leaf) in leaf_idx.iter().zip(leaves) {
+            for (j, l) in leaf?.iter().enumerate() {
+                let p = *i as u32 * root.leaf_span + j as u32 + 1;
+                if !l.is_zero() && p <= root.db_pages {
+                    by_obj.entry(l.obj).or_default().push((p, *l));
+                }
+            }
+        }
+        let mut cands: Vec<(u64, ObjRef, Vec<(u32, Loc)>)> = vec![];
+        for (obj, pages) in by_obj {
+            let Some(size) = sizes.get(&self.key(&obj.key())).copied() else { continue };
+            let live: u64 = pages.iter().map(|(_, l)| l.len as u64).sum();
+            if size < self.cfg.merge_below_bytes || live * 2 < size {
+                cands.push((size, obj, pages));
+            }
+        }
+        if cands.len() < self.cfg.merge_min_objects.max(2) {
+            return Ok((0, 0, 0));
+        }
+        cands.sort_by_key(|c| c.0);
+        let mut budget = self.cfg.merge_budget_bytes;
+        let mut chosen = vec![];
+        for (_, obj, pages) in cands {
+            let live: u64 = pages.iter().map(|(_, l)| l.len as u64).sum();
+            if live > budget && !chosen.is_empty() {
+                break;
+            }
+            budget = budget.saturating_sub(live);
+            chosen.push((obj, pages));
+        }
+        let n_objects = chosen.len() as u64;
+        // Fetch the page blobs as stored (no re-compression), one range read
+        // per stretch of neighbouring pages.
+        const GAP: u32 = 64 << 10;
+        let mut reads: Vec<(ObjRef, u32, u32, Vec<(u32, Loc)>)> = vec![];
+        for (obj, mut pages) in chosen {
+            pages.sort_by_key(|(_, l)| l.off);
+            for (p, l) in pages {
+                match reads.last_mut() {
+                    Some((o, _, e, ps)) if *o == obj && l.off >= *e && l.off - *e <= GAP => {
+                        *e = l.off + l.len;
+                        ps.push((p, l));
+                    }
+                    _ => reads.push((obj, l.off, l.off + l.len, vec![(p, l)])),
+                }
+            }
+        }
+        let fetched = par_map(reads, self.cfg.upload_threads, |(obj, s, e, ps)| -> Result<Vec<(u32, Vec<u8>)>> {
+            let b = self.store.get_range(&self.key(&obj.key()), s as u64, e as u64)?;
+            let mut out = vec![];
+            for (p, l) in ps {
+                let blob = b.get((l.off - s) as usize..(l.off - s + l.len) as usize).ok_or_else(|| format::FormatError::Corrupt("short read while merging".into()))?;
+                let (got, _, _) = format::decode_page(blob)?; // also checks the checksum
+                if got != p {
+                    return Err(format::FormatError::Corrupt(format!("merge: expected page {p}, found {got}")).into());
+                }
+                out.push((p, blob.to_vec()));
+            }
+            Ok(out)
+        });
+        let mut blobs: Vec<(u32, Vec<u8>)> = vec![];
+        for f in fetched {
+            blobs.extend(f?);
+        }
+        blobs.sort_by_key(|b| b.0);
+        // Pack into large objects.
+        let mut groups: Vec<Vec<(u32, Vec<u8>)>> = vec![];
+        let mut cur_len = 0usize;
+        for b in blobs {
+            if groups.is_empty() || cur_len + b.1.len() > self.cfg.segment_bytes {
+                groups.push(vec![]);
+                cur_len = 0;
+            }
+            cur_len += b.1.len();
+            groups.last_mut().unwrap().push(b);
+        }
+        let uploaded = par_map(groups, self.cfg.upload_threads, |g| -> Result<Vec<(u32, Loc)>> {
+            let obj = ObjRef::seg(format::new_id());
+            let mut body = Vec::with_capacity(g.iter().map(|b| b.1.len()).sum());
+            let mut locs = vec![];
+            for (p, blob) in g {
+                locs.push((p, Loc { obj, off: body.len() as u32, len: blob.len() as u32 }));
+                body.extend_from_slice(&blob);
+            }
+            self.store.put(&self.key(&obj.key()), body, PutMode::Overwrite)?;
+            Ok(locs)
+        });
+        let mut moved: crate::pagemap::PageMap = Default::default();
+        for u in uploaded {
+            for (p, l) in u? {
+                moved.insert(p, l);
+            }
+        }
+        let n_pages = moved.len() as u64;
+        let n_bytes: u64 = moved.iter().map(|(_, l)| l.len as u64).sum();
+        // The same version, with the moved pages' new locations.
+        let merged = Snapshot { version: root.r.version, page_size: root.page_size, db_pages: root.db_pages, ckpt: Some(root.clone()), delta: moved, chain: 0 };
+        let mut new_snap = self.checkpoint(&merged)?;
+        let new_root = new_snap.ckpt.clone().expect("checkpoint has a root");
+        // Adopt it, if the writer has not moved to another checkpoint.
+        let mut st = self.st.lock();
+        let cur = st.latest.clone();
+        if cur.ckpt.as_ref().is_some_and(|c| c.r == root.r) {
+            new_snap.version = cur.version;
+            new_snap.db_pages = cur.db_pages;
+            new_snap.page_size = cur.page_size;
+            new_snap.delta = cur.delta.clone();
+            new_snap.chain = cur.chain;
+            st.latest = Arc::new(new_snap);
+            let _ = self.hint_tx.lock().send((cur.version, new_root.r));
+        }
+        drop(st);
+        self.stats.merges.fetch_add(1, Relaxed);
+        Ok((n_objects, n_pages, n_bytes))
+    }
+
+    /// Number of distinct objects the newest checkpoint points pages at.
+    pub fn referenced_objects(&self) -> Result<usize> {
+        let snap = self.latest();
+        let Some(root) = snap.ckpt.clone() else { return Ok(0) };
+        let mut objs = std::collections::HashSet::new();
+        for l in root.leaves.iter().filter(|l| l.len > 0) {
+            for e in self.load_leaf(l)?.iter() {
+                if !e.is_zero() {
+                    objs.insert(e.obj);
+                }
+            }
+        }
+        Ok(objs.len())
     }
 
     fn maybe_auto_gc(&self) {

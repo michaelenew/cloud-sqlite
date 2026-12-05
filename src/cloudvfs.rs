@@ -411,9 +411,9 @@ impl FileImpl for MainFile {
                 };
                 Some(match self.db.gc(retention) {
                     Ok(r) => Ok(Some(format!(
-                        "deleted={} bytes_deleted={} seen={} oldest_version_kept={} oldest_checkpoint_kept={} delete_errors={} live_readers={} expired_readers={} skipped={}",
+                        "deleted={} bytes_deleted={} seen={} oldest_version_kept={} oldest_checkpoint_kept={} delete_errors={} live_readers={} expired_readers={} skipped={} merged_objects={} merged_pages={}",
                         r.objects_deleted, r.bytes_deleted, r.objects_seen, r.oldest_version_kept, r.oldest_checkpoint_kept, r.delete_errors,
-                        r.live_readers, r.expired_readers, r.skipped
+                        r.live_readers, r.expired_readers, r.skipped, r.merged_objects, r.merged_pages
                     ))),
                     Err(e) => Err(e.to_string()),
                 })
