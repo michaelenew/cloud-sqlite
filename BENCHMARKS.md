@@ -35,6 +35,10 @@ about 30% as noise.
   and cloud-sqlite, including cloud-sqlite into the bucket, because it
   uploads in parallel while the transaction runs. DuckDB's load-and-export
   to Parquet in the bucket took 1.85 s.
+- **Read-ahead that follows the tables (added after the runs above) made
+  first reads from the bucket 1.3-2.3x faster** (where temporary storage
+  is on local disk) and short key ranges about 12x, with no cost to
+  writes. See "Read-ahead that follows the tables".
 - **A column-store extension for SQLite (stanchion) did not help.** It runs
   on cloud-sqlite unchanged and gives correct answers, but it was slower
   than a plain table on almost every test, and 4-7x slower on a first read
@@ -256,6 +260,79 @@ the better route. If cloud-sqlite ever wants column storage of its own,
 reading column chunks in parallel (rather than one after another) would
 matter more than the layout itself.
 
+## Read-ahead that follows the tables (December 2026)
+
+The tables above were measured before this change. cloud-sqlite now fetches
+ahead in the order a scan will read the pages, rather than guessing from
+page numbers. It learns that order in two ways: from SQLite's query plan
+(a hook runs `EXPLAIN` once per distinct statement and notes which tables
+and indexes it reads from start to end), and from the pattern of pages
+SQLite asks for. Merging also stores each table's pages together. Same
+data, same harness, same emulator and 20 ms delay; single runs against
+the bucket, local figures are medians of three rounds.
+
+### Object storage (S3 API, 20 ms per request), before and after
+
+| | defaults, before | defaults, after | temp on local disk, before | temp on local disk, after | temp on local disk + 512 MB cache, before | temp on local disk + 512 MB cache, after |
+|---|---|---|---|---|---|---|
+| Bulk load | 782 ms | 789 ms | 791 ms | 762 ms | 755 ms | 778 ms |
+| Small transaction: insert one row | 26 ms | 26 ms | 25 ms | 26 ms | 25 ms | 25 ms |
+| Small transaction: update one row | 36 ms | 35 ms | 35 ms | 36 ms | 28 ms | 29 ms |
+| Update 10% of rows, one statement | 9.60 s | 7.98 s | 3.61 s | 2.36 s | 423 ms | 456 ms |
+| Point lookup by key, nothing cached | 106 ms | 103 ms | 104 ms | 80 ms | 120 ms | 123 ms |
+| Sum over 1,000 consecutive keys | 11.5 ms | **1.0 ms** | 10.9 ms | **0.9 ms** | 11.8 ms | **0.9 ms** |
+| GROUP BY over all rows, first run | 5.94 s | 5.42 s | 1.23 s | 751 ms | 1.10 s | **591 ms** |
+| Filter on a non-indexed column, first run | 935 ms | 562 ms | 943 ms | 609 ms | 765 ms | **335 ms** |
+| Filter on a non-indexed column, repeated | 414 ms | 485 ms | 420 ms | 525 ms | 43 ms | 39 ms |
+| Join + GROUP BY + top 10, first run | 6.12 s | 5.68 s | 1.54 s | 1.21 s | 1.34 s | **728 ms** |
+
+- **First reads from the bucket got 1.3-2.3x faster** (with temporary
+  storage on local disk, and the filter in every setting), and short key ranges
+  about 12x (one request instead of several in a row).
+- **With default settings GROUP BY and joins are still about 5.5 s**: their
+  sorting goes to temporary storage in the bucket, which read-ahead does not
+  touch. Recommendation 1 below still stands.
+- **A repeated full scan with a 64 MB cache was not helped** (414 → 485 ms,
+  within this benchmark's noise): the 67 MiB table does not fit, so every
+  scan fetches it all again whatever the order.
+- **Locally nothing got slower.** Scans and aggregates were 10-35% faster
+  (filter 113 → 77 ms, GROUP BY 367 → 294 ms); single-row commits were
+  unchanged. The statement hook costs about 1 µs per statement: a cached
+  lookup took 4 µs with read-ahead and 3 µs without, measured back to back.
+- On a table scattered by years of small updates the gain is larger:
+  `tests/prefetch.rs` measures a cold scan of such a table going from
+  2.07 s to 334 ms, and to 122 ms once merging stored it in order.
+
+A bug found while measuring this: with a full cache, a scan evicted the
+pages just ahead of itself (they were the oldest in the cache) after
+read-ahead had found them cached, so SQLite then fetched each one alone.
+The 10% update took 6.1 s instead of 3.6 s with local temporary storage.
+Fixed before the numbers above were taken; `full_cache_scan_keeps_pages_ahead`
+in `tests/prefetch.rs` fails without the fix.
+
+### Reference only: covering indexes
+
+A covering index is an index that holds every column a query needs, so
+SQLite answers the query from the index alone, without reading the full
+rows. That is close to what a column layout offers (read only the needed
+columns), so it shows how much of DuckDB's lead on first reads comes from
+reading fewer bytes. **It is not a proposal:** it means hand-designing
+indexes per query, and every write pays for them. Three indexes were added
+after the writes (status, qty, price; created_at; customer_id, qty, price).
+
+| Temp on local disk, after read-ahead | no extra indexes | covering indexes | covering + 512 MB cache | DuckDB on Parquet (earlier run) |
+|---|---|---|---|---|
+| GROUP BY over all rows, first run | 751 ms | 293 ms | 270 ms | 148 ms |
+| GROUP BY over all rows, repeated | 692 ms | 63 ms | 59 ms | 51 ms |
+| Filter on created_at, first run | 609 ms | 79 ms | 76 ms | 89 ms |
+| Join + GROUP BY + top 10, first run | 1.21 s | 529 ms | 507 ms | 250 ms |
+| Building the indexes | n/a | 2.5 s | 1.3 s | n/a |
+| Stored size | 64 MiB | 83 MiB | 80 MiB | 22 MiB |
+
+Reading only the needed columns closes most of the gap to DuckDB on a first
+read (within 2x, and level on the filter, which becomes a range lookup).
+The rest is DuckDB's smaller files and its use of several cores.
+
 ## Recommendations for cloud-sqlite
 
 1. **Default temporary files to local disk when the machine has one**, and
@@ -287,6 +364,9 @@ python3 summarize.py results.jsonl                         # the tables above
 export STANCHION=/path/to/libstanchion.so
 SYSTEMS="stanchion-sqlite-local stanchion-cloud-local stanchion-cloud-s3" ./run.sh
 SKIP_UPDATES=1 LABEL=sqlite-local-noupdates SYSTEMS=sqlite-local ./run.sh  # result check
+# Read-ahead off (READ_AHEAD=0), covering indexes (COVERING=1), request
+# counters around the bulk update on stderr (BENCH_STATS=1):
+SCRATCH_DIR=/tmp/scratch COVERING=1 LABEL=cloud-s3-localtemp-covering SYSTEMS=cloud-s3 ./run.sh
 ```
 
 Raw results of the runs above: `bench/results/`.
