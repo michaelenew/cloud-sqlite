@@ -139,7 +139,7 @@ struct Run {
     ours: Connection,
     reference: Connection,
     small_cache: bool,
-    stats: [u64; 6],
+    stats: [u64; 8],
 }
 
 impl Run {
@@ -158,7 +158,7 @@ impl Run {
         let reference = Connection::open_in_memory().unwrap();
         let ps = [1024, 4096, 8192, 65536][r.random_range(0..4)];
         let small_cache = r.random_bool(0.5);
-        let mut run = Run { seed, r, store, tweak, faults, machine, ours, reference, small_cache, stats: [0; 6] };
+        let mut run = Run { seed, r, store, tweak, faults, machine, ours, reference, small_cache, stats: [0; 8] };
         let schema = format!(
             "PRAGMA page_size={ps}; CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER, s TEXT, b BLOB); CREATE INDEX a_k ON a(k); \
              CREATE TABLE w(x TEXT PRIMARY KEY, y) WITHOUT ROWID;"
@@ -302,11 +302,24 @@ fn differential_fuzz() {
     let seeds = env("FUZZ_SEEDS", 24);
     let blocks = env("FUZZ_BLOCKS", 40);
     let seed0 = env("FUZZ_SEED0", 1);
-    let mut total = [0u64; 6];
+    let mut total = [0u64; 8];
     for seed in seed0..seed0 + seeds {
         let mut run = Run::new(seed);
         for i in 0..blocks {
             run.block();
+            if run.r.random_bool(0.12) {
+                // Garbage collection with no retention at all, sometimes
+                // while the store is failing requests.
+                if run.r.random_bool(0.5) {
+                    run.faults_on();
+                }
+                if let Ok(r) = run.ours.query_row("PRAGMA cloudsqlite_gc = 0", [], |r| r.get::<_, String>(0)) {
+                    run.stats[6] += 1;
+                    let n: u64 = r.split(' ').next().and_then(|x| x.strip_prefix("deleted=")).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    run.stats[7] += n;
+                }
+                run.faults_off();
+            }
             if i % 10 == 9 {
                 run.check(&format!("after block {i}"));
                 if run.r.random_bool(0.3) {
@@ -322,7 +335,7 @@ fn differential_fuzz() {
             }
         }
         run.check("end");
-        for i in 0..6 {
+        for i in 0..8 {
             total[i] += run.stats[i];
         }
         eprintln!(
@@ -332,7 +345,7 @@ fn differential_fuzz() {
         );
     }
     eprintln!(
-        "totals: aborted-by-injected-fault={} crashes={} commits={} in-doubt={} (of which landed={}) failed-commits={}",
-        total[0], total[1], total[2], total[3], total[4], total[5]
+        "totals: aborted-by-injected-fault={} crashes={} commits={} in-doubt={} (of which landed={}) failed-commits={} gc-runs={} objects-collected={}",
+        total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7]
     );
 }

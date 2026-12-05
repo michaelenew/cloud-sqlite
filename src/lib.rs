@@ -13,6 +13,7 @@ pub mod cloudvfs;
 pub mod engine;
 pub mod format;
 pub mod lock;
+pub mod pagemap;
 pub mod scratch;
 pub mod store;
 #[cfg(feature = "s3")]

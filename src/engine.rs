@@ -53,6 +53,16 @@ pub struct Config {
     /// On open, fetch the page map and every b-tree interior page in the
     /// background, so cold lookups cost about one round trip.
     pub warm_on_open: bool,
+    /// Garbage collection keeps every version committed within this window,
+    /// so read transactions shorter than it never lose their pages.
+    pub gc_retention: Duration,
+    /// Run garbage collection in the background after every this many
+    /// checkpoints written by this machine; 0 turns automatic runs off.
+    pub gc_every_checkpoints: u32,
+    /// A reader idle for longer than this double-checks the "latest" hint
+    /// before deciding nothing changed (the log entries right after its
+    /// version may have been garbage collected).
+    pub idle_recheck: Duration,
 }
 
 impl Config {
@@ -75,6 +85,9 @@ impl Config {
             upload_threads: 8,
             commit_retries: 3,
             warm_on_open: true,
+            gc_retention: Duration::from_secs(3600),
+            gc_every_checkpoints: 16,
+            idle_recheck: Duration::from_secs(30),
         }
     }
 }
@@ -101,14 +114,14 @@ pub struct Snapshot {
     pub page_size: u32,
     pub db_pages: u32,
     pub ckpt: Option<Arc<CkptRoot>>,
-    pub delta: im::HashMap<u32, Loc>,
+    pub delta: crate::pagemap::PageMap,
     /// Log entries applied on top of `ckpt`.
     pub chain: u32,
 }
 
 impl Snapshot {
     pub fn empty() -> Snapshot {
-        Snapshot { version: 0, page_size: 0, db_pages: 0, ckpt: None, delta: im::HashMap::new(), chain: 0 }
+        Snapshot { version: 0, page_size: 0, db_pages: 0, ckpt: None, delta: crate::pagemap::PageMap::new(), chain: 0 }
     }
     pub fn ckpt_ref(&self) -> CkptRef {
         self.ckpt.as_ref().map(|c| c.r).unwrap_or(CkptRef::NONE)
@@ -119,7 +132,7 @@ impl Snapshot {
         s.page_size = h.page_size;
         if h.db_pages < s.db_pages {
             let n = h.db_pages;
-            s.delta.retain(|p, _| *p <= n);
+            s.delta.truncate_above(n);
         }
         s.db_pages = h.db_pages;
         for (p, l) in &h.delta {
@@ -137,15 +150,14 @@ pub struct Overlay {
     /// Smallest size the file had during the transaction. Pages above it
     /// that were not rewritten read as zeros, not as their old content.
     pub min_size: u32,
-    pub pages: HashMap<u32, OPage>,
+    /// Changed pages still in memory...
+    pub mem: HashMap<u32, Box<[u8]>>,
+    /// ...and changed pages already uploaded early. A page is in at most one.
+    pub staged: crate::pagemap::PageMap,
     pub mem_bytes: usize,
     pub touched: bool,
 }
 
-pub enum OPage {
-    Mem(Box<[u8]>),
-    Staged(Loc),
-}
 
 impl Overlay {
     pub fn new(base: &Snapshot) -> Overlay {
@@ -153,7 +165,8 @@ impl Overlay {
             page_size: base.page_size,
             size_pages: base.db_pages,
             min_size: base.db_pages,
-            pages: HashMap::new(),
+            mem: HashMap::new(),
+            staged: crate::pagemap::PageMap::new(),
             mem_bytes: 0,
             touched: false,
         }
@@ -170,6 +183,18 @@ pub struct DbStats {
     pub page_fetches: AtomicU64,
     /// Pages brought in by sequential-scan prefetch.
     pub prefetched_pages: AtomicU64,
+    pub gc_runs: AtomicU64,
+}
+
+/// What one garbage collection run did.
+#[derive(Debug, Default, Clone)]
+pub struct GcReport {
+    pub oldest_version_kept: u64,
+    pub oldest_checkpoint_kept: u64,
+    pub objects_seen: u64,
+    pub objects_deleted: u64,
+    pub bytes_deleted: u64,
+    pub delete_errors: u64,
 }
 
 struct DbState {
@@ -187,10 +212,12 @@ pub struct Database {
     pub cache: Arc<MemCache>,
     st: Mutex<DbState>,
     pub locks: crate::lock::LockTable,
-    hint_tx: Mutex<mpsc::Sender<u64>>,
+    hint_tx: Mutex<mpsc::Sender<(u64, CkptRef)>>,
     pub stats: DbStats,
     /// Scan detector: the last missed page and the current prefetch window.
     scan: Mutex<(u32, u32)>,
+    me: std::sync::Weak<Database>,
+    gc_running: std::sync::atomic::AtomicBool,
 }
 
 fn page_is_hot(pgno: u32, p: &[u8]) -> bool {
@@ -199,6 +226,21 @@ fn page_is_hot(pgno: u32, p: &[u8]) -> bool {
 }
 
 /// Run `f` over `items` on up to `threads` threads, keeping order.
+/// The "latest" hint: `version` or `version ckpt_version ckpt_id`.
+fn hint_text(v: u64, c: CkptRef) -> String {
+    if c.is_none() { v.to_string() } else { format!("{v} {} {:016x}", c.version, c.id) }
+}
+
+fn parse_hint(s: &str) -> Option<(u64, Option<CkptRef>)> {
+    let mut it = s.split_whitespace();
+    let v = it.next()?.parse().ok()?;
+    let c = match (it.next().and_then(|x| x.parse().ok()), it.next().and_then(|x| u64::from_str_radix(x, 16).ok())) {
+        (Some(version), Some(id)) => Some(CkptRef { version, id }),
+        _ => None,
+    };
+    Some((v, c))
+}
+
 pub fn par_map<T: Send, U: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) -> U + Sync) -> Vec<U> {
     if items.len() <= 1 || threads <= 1 {
         return items.into_iter().map(f).collect();
@@ -229,7 +271,7 @@ impl Database {
         };
         let store = Arc::new(Counting::new(cfg.store.clone()));
         let prefix = format!("{}{}/", cfg.prefix, name);
-        let (tx, rx) = mpsc::channel::<u64>();
+        let (tx, rx) = mpsc::channel::<(u64, CkptRef)>();
         {
             // Writes the "latest" hint in the background, coalescing bursts.
             let store = store.clone();
@@ -237,18 +279,21 @@ impl Database {
             std::thread::Builder::new()
                 .name("cloudsqlite-hint".into())
                 .spawn(move || {
-                    while let Ok(mut v) = rx.recv() {
-                        while let Ok(n) = rx.try_recv() {
+                    while let Ok((mut v, mut c)) = rx.recv() {
+                        while let Ok((n, nc)) = rx.try_recv() {
                             v = v.max(n);
+                            if nc.version > c.version {
+                                c = nc;
+                            }
                         }
-                        if let Err(e) = store.put(&key, v.to_string().into_bytes(), PutMode::Overwrite) {
+                        if let Err(e) = store.put(&key, hint_text(v, c).into_bytes(), PutMode::Overwrite) {
                             log::warn!("could not update latest hint: {e}");
                         }
                     }
                 })
                 .expect("spawn");
         }
-        let db = Arc::new(Database {
+        let db = Arc::new_cyclic(|me| Database {
             name: name.to_string(),
             prefix,
             store,
@@ -259,6 +304,8 @@ impl Database {
             hint_tx: Mutex::new(tx),
             stats: Default::default(),
             scan: Mutex::new((0, 0)),
+            me: me.clone(),
+            gc_running: Default::default(),
         });
         let snap = db.load_latest()?;
         let mut st = db.st.lock();
@@ -310,12 +357,18 @@ impl Database {
     }
 
     /// Find the newest version number: the hint, then probing forward.
+    fn read_hint(&self) -> Result<Option<(u64, Option<CkptRef>)>> {
+        match self.store.get(&self.key("latest")) {
+            Ok(b) => Ok(parse_hint(&String::from_utf8_lossy(&b))),
+            Err(StoreError::NotFound) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn load_latest(&self) -> Result<Snapshot> {
-        let hint = match self.store.get(&self.key("latest")) {
-            Ok(b) => String::from_utf8_lossy(&b).trim().parse::<u64>().ok(),
-            Err(StoreError::NotFound) => None,
-            Err(e) => return Err(e.into()),
-        };
+        let hinted = self.read_hint()?;
+        let hint = hinted.map(|h| h.0);
+        let hint_ckpt = hinted.and_then(|h| h.1);
         let start = match hint.map(|v| (v, self.read_log_header(v))) {
             Some((_, Ok(h))) => Some(h),
             Some((_, Err(Error::Store(StoreError::NotFound)))) | None => {
@@ -329,9 +382,29 @@ impl Database {
             Some((_, Err(e))) => return Err(e),
         };
         let Some(h) = start else { return Ok(Snapshot::empty()) };
-        let base = self.build(h.ckpt, h.version, vec![h])?;
-        let newer = self.discover(base.version)?;
-        Ok(newer.iter().fold(base, |s, h| s.apply(h)))
+        let (hv, hc) = (h.version, h.ckpt);
+        let newer = self.discover(hv)?;
+        // Build from the newest checkpoint any of these entries names, so
+        // this machine never depends on a checkpoint the writer may delete.
+        let (c, target) = match newer.last() {
+            Some(l) => (if l.ckpt.version > hc.version { l.ckpt } else { hc }, l.version),
+            None => (hc, hv),
+        };
+        let mut known = newer;
+        known.push(h);
+        // The hint may name a checkpoint written after the newest log entry
+        // (checkpoints follow commits). Starting from it avoids replaying a
+        // long list of changes.
+        if let Some(hc2) = hint_ckpt
+            && hc2.version > c.version
+            && hc2.version <= target
+        {
+            match self.build(hc2, target, known.clone()) {
+                Err(Error::Store(StoreError::NotFound)) => {}
+                r => return r,
+            }
+        }
+        self.build(c, target, known)
     }
 
     /// Headers of all versions after `from`, in order.
@@ -366,7 +439,7 @@ impl Database {
     fn build(&self, c: CkptRef, target: u64, known: Vec<LogHeader>) -> Result<Snapshot> {
         let root = self.load_ckpt(c)?;
         let mut snap = match &root {
-            Some(r) => Snapshot { version: r.r.version, page_size: r.page_size, db_pages: r.db_pages, ckpt: root.clone(), delta: im::HashMap::new(), chain: 0 },
+            Some(r) => Snapshot { version: r.r.version, page_size: r.page_size, db_pages: r.db_pages, ckpt: root.clone(), delta: crate::pagemap::PageMap::new(), chain: 0 },
             None => Snapshot::empty(),
         };
         let mut have: HashMap<u64, LogHeader> = known.into_iter().map(|h| (h.version, h)).collect();
@@ -404,10 +477,22 @@ impl Database {
         self.stats.refreshes.fetch_add(1, Relaxed);
         let cur = st.latest.clone();
         let news = self.discover(cur.version)?;
+        if news.is_empty() && st.checked.is_none_or(|t| t.elapsed() >= self.cfg.idle_recheck) {
+            // Nothing after our version: true, or the entries after it were
+            // garbage collected while we were idle. The hint tells.
+            let hint = self.read_hint()?.map(|h| h.0);
+            if hint.is_some_and(|h| h > cur.version) {
+                log::info!("{}: version {} is no longer in the log; reloading", self.name, cur.version + 1);
+                st.latest = Arc::new(self.load_latest()?);
+                st.checked = Some(Instant::now());
+                st.stale = false;
+                return Ok(st.latest.clone());
+            }
+        }
         if let Some(last) = news.last() {
-            let grown = cur.delta.len() + news.iter().map(|h| h.delta.len()).sum::<usize>();
-            let rebase = last.ckpt.version > cur.ckpt_ref().version
-                && (grown > self.cfg.checkpoint_pages || cur.chain as usize + news.len() > 2 * self.cfg.checkpoint_log_entries as usize);
+            // Always move to the newest checkpoint: older ones (and their
+            // manifest leaves) are what garbage collection deletes.
+            let rebase = last.ckpt.version > cur.ckpt_ref().version;
             let snap = if rebase {
                 let c = last.ckpt;
                 let target = last.version;
@@ -440,7 +525,7 @@ impl Database {
         if pgno == 0 || pgno > snap.db_pages {
             return Ok(None);
         }
-        let loc = match snap.delta.get(&pgno) {
+        let loc = match snap.delta.get(pgno) {
             Some(l) => *l,
             None => {
                 let Some(root) = &snap.ckpt else { return Ok(None) };
@@ -460,8 +545,18 @@ impl Database {
     /// reads ahead in the same object and caches every page it finds there.
     pub fn fetch(&self, loc: &Loc, pgno: u32) -> Result<Arc<[u8]>> {
         let k = Key::from(loc);
-        if let Some(Entry::Page(p)) = self.cache.get(&k) {
-            return Ok(p);
+        match self.cache.get(&k) {
+            Some(Entry::Page(p)) => return Ok(p),
+            Some(Entry::Raw(raw)) => {
+                if let Ok((got, page, _)) = format::decode_page(&raw)
+                    && got == pgno
+                {
+                    let page: Arc<[u8]> = page.into();
+                    self.cache.insert(k, Entry::Page(page.clone()), page_is_hot(pgno, &page));
+                    return Ok(page);
+                }
+            }
+            _ => {}
         }
         self.stats.page_fetches.fetch_add(1, Relaxed);
         let want = (loc.len as usize).max(self.cfg.read_ahead_bytes) as u64;
@@ -480,9 +575,10 @@ impl Database {
                 break;
             }
             let nk = Key { obj: loc.obj, off: loc.off + pos as u32 };
-            if let Ok((np, nb, _)) = format::decode_page(&b[pos..pos + n]) {
-                let hot = page_is_hot(np, &nb);
-                self.cache.insert(nk, Entry::Page(nb.into()), hot);
+            // Kept compressed: most read-ahead pages are never used, so
+            // decoding them all would waste CPU and cache space.
+            if self.cache.get(&nk).is_none() {
+                self.cache.insert(nk, Entry::Raw(b[pos..pos + n].into()), false);
             }
             pos += n;
         }
@@ -655,13 +751,7 @@ impl Database {
     /// Upload every in-memory overlay page now, as segment objects, so the
     /// transaction's memory use stays bounded.
     pub fn stage(&self, ov: &mut Overlay) -> Result<()> {
-        let mut mem: Vec<(u32, Box<[u8]>)> = vec![];
-        let pgnos: Vec<u32> = ov.pages.iter().filter(|(_, p)| matches!(p, OPage::Mem(_))).map(|(k, _)| *k).collect();
-        for p in pgnos {
-            if let Some(OPage::Mem(b)) = ov.pages.remove(&p) {
-                mem.push((p, b));
-            }
-        }
+        let mut mem: Vec<(u32, Box<[u8]>)> = std::mem::take(&mut ov.mem).into_iter().collect();
         mem.sort_by_key(|(p, _)| *p);
         let level = self.cfg.compression_level;
         let per_seg = (self.cfg.segment_bytes / ov.page_size.max(1) as usize).max(1);
@@ -692,8 +782,12 @@ impl Database {
                 Ok(locs) => {
                     for (p, l, data) in locs {
                         ov.mem_bytes -= data.len();
-                        ov.pages.insert(p, OPage::Staged(l));
+                        ov.staged.insert(p, l);
                         self.stats.staged_pages.fetch_add(1, Relaxed);
+                        // The writer often reads back what it just wrote:
+                        // keep it, so that costs no round trip.
+                        let hot = page_is_hot(p, &data);
+                        self.cache.insert(Key::from(&l), Entry::Page(Arc::from(data)), hot);
                     }
                 }
                 Err(e) => first_err = Some(e),
@@ -717,17 +811,18 @@ impl Database {
         let level = self.cfg.compression_level;
         let mut inline: Vec<(u32, &[u8])> = vec![];
         let mut delta: Vec<(u32, Loc)> = vec![];
-        for (p, page) in &ov.pages {
-            if *p > ov.size_pages {
-                continue;
+        for (p, b) in &ov.mem {
+            if *p <= ov.size_pages {
+                inline.push((*p, b));
             }
-            match page {
-                OPage::Mem(b) => inline.push((*p, b)),
-                OPage::Staged(l) => delta.push((*p, *l)),
+        }
+        for (p, l) in ov.staged.iter() {
+            if p <= ov.size_pages {
+                delta.push((p, l));
             }
         }
         for p in ov.min_size + 1..=ov.size_pages {
-            if !ov.pages.contains_key(&p) {
+            if !ov.mem.contains_key(&p) && ov.staged.get(p).is_none() {
                 delta.push((p, Loc::ZERO));
             }
         }
@@ -780,7 +875,8 @@ impl Database {
         // Seed the cache with what we just wrote, if it is small.
         if body.len() < self.cache.budget() / 8 {
             for (p, d) in &inline {
-                if let Some((_, l)) = resolved.delta.iter().find(|(q, _)| q == p) {
+                if let Ok(i) = resolved.delta.binary_search_by_key(p, |e| e.0) {
+                    let l = &resolved.delta[i].1;
                     self.cache.insert(Key::from(l), Entry::Page(Arc::from(*d)), page_is_hot(*p, d));
                 }
             }
@@ -793,14 +889,17 @@ impl Database {
         } else {
             if snap.chain >= self.cfg.checkpoint_log_entries || snap.delta.len() >= self.cfg.checkpoint_pages {
                 match self.checkpoint(&snap) {
-                    Ok(s) => snap = s,
+                    Ok(s) => {
+                        snap = s;
+                        self.maybe_auto_gc();
+                    }
                     Err(e) => log::warn!("checkpoint of version {v} failed (will retry): {e}"),
                 }
             }
             st.latest = Arc::new(snap);
             st.checked = Some(Instant::now());
         }
-        let _ = self.hint_tx.lock().send(v);
+        let _ = self.hint_tx.lock().send((v, st.latest.ckpt_ref()));
         Ok(st.latest.clone())
     }
 
@@ -860,7 +959,7 @@ impl Database {
                 let p = i as u32 * span + j as u32 + 1;
                 if p > snap.db_pages {
                     *e = Loc::ZERO;
-                } else if let Some(l) = snap.delta.get(&p) {
+                } else if let Some(l) = snap.delta.get(p) {
                     *e = *l;
                 }
             }
@@ -882,15 +981,151 @@ impl Database {
         let root = CkptRoot { r, page_size: snap.page_size, db_pages: snap.db_pages, leaf_span: span, leaves };
         self.store.put(&self.key(&format::ckpt_key(r)), root.encode(), PutMode::Create)?;
         self.stats.checkpoints.fetch_add(1, Relaxed);
-        Ok(Snapshot { version: snap.version, page_size: snap.page_size, db_pages: snap.db_pages, ckpt: Some(Arc::new(root)), delta: im::HashMap::new(), chain: 0 })
+        Ok(Snapshot { version: snap.version, page_size: snap.page_size, db_pages: snap.db_pages, ckpt: Some(Arc::new(root)), delta: crate::pagemap::PageMap::new(), chain: 0 })
     }
 
     /// Force a checkpoint of the latest version now.
     pub fn checkpoint_now(&self) -> Result<()> {
         let mut st = self.st.lock();
         let s = self.checkpoint(&st.latest.clone())?;
+        let _ = self.hint_tx.lock().send((s.version, s.ckpt_ref()));
         st.latest = Arc::new(s);
         Ok(())
+    }
+
+    /// Delete objects that no version committed within `retention` (nor the
+    /// newest version) can reach. Safe to run while others read and write:
+    /// anything created within `retention` is never deleted, so in-flight
+    /// uploads and checkpoints are left alone.
+    pub fn gc(&self, retention: Duration) -> Result<GcReport> {
+        if self.cfg.read_only {
+            return Err(Error::Unsupported("garbage collection needs a writer".into()));
+        }
+        let mut rep = GcReport::default();
+        let latest = self.refresh(true)?;
+        if latest.version == 0 {
+            return Ok(rep);
+        }
+        let now = now_ms();
+        let cutoff = now.saturating_sub(retention.as_millis() as u64);
+        let logs = self.store.list(&self.key("log/"), None)?;
+        let ver = |k: &str| k.rsplit('/').next().and_then(|x| x.parse::<u64>().ok());
+        // Oldest version that must stay readable.
+        let vmin = logs
+            .iter()
+            .filter(|m| m.modified_ms >= cutoff)
+            .filter_map(|m| ver(&m.key))
+            .filter(|v| *v <= latest.version)
+            .min()
+            .unwrap_or(latest.version)
+            .min(latest.version);
+        // The checkpoint it was built from. Readers of any retained version
+        // use that checkpoint or a newer one.
+        let cmin = self.read_log_header(vmin)?.ckpt.version;
+        rep.oldest_version_kept = vmin;
+        rep.oldest_checkpoint_kept = cmin;
+
+        let mut live: std::collections::HashSet<String> = Default::default();
+        let mark = |l: &Loc, live: &mut std::collections::HashSet<String>| {
+            if !l.is_zero() && l.obj != ObjRef::SELF_ {
+                live.insert(self.key(&l.obj.key()));
+            }
+        };
+        // Log entries after the oldest kept checkpoint: needed to rebuild
+        // any retained version from it.
+        let kept_logs: Vec<u64> = logs.iter().filter_map(|m| ver(&m.key)).filter(|v| *v > cmin).collect();
+        for h in par_map(kept_logs, self.cfg.upload_threads, |v| self.read_log_header(v)) {
+            let h = match h {
+                Ok(h) => h,
+                Err(Error::Store(StoreError::NotFound)) => continue,
+                Err(e) => return Err(e),
+            };
+            live.insert(self.key(&format::log_key(h.version)));
+            for (_, l) in &h.delta {
+                mark(l, &mut live);
+            }
+        }
+        // Checkpoints from cmin on, their manifest leaves, and every page
+        // those leaves point at.
+        let ckpts = self.store.list(&self.key("ckpt/"), None)?;
+        let mut leaf_locs: std::collections::HashSet<Loc> = Default::default();
+        for m in &ckpts {
+            let name = m.key.rsplit('/').next().unwrap_or("");
+            let v: Option<u64> = name.split('-').next().and_then(|x| x.parse().ok());
+            if v.is_some_and(|v| v >= cmin) {
+                live.insert(m.key.clone());
+                let root = CkptRoot::decode(&self.store.get(&m.key)?)?;
+                for l in root.leaves.iter().filter(|l| l.len > 0) {
+                    mark(l, &mut live);
+                    leaf_locs.insert(*l);
+                }
+            }
+        }
+        for leaf in par_map(leaf_locs.into_iter().collect(), self.cfg.upload_threads, |l| self.load_leaf(&l)) {
+            for l in leaf?.iter() {
+                mark(l, &mut live);
+            }
+        }
+        // Sweep.
+        let mut doomed: Vec<(String, u64)> = vec![];
+        for dir in ["log/", "ckpt/", "leaf/", "seg/"] {
+            let metas = if dir == "log/" { logs.clone() } else if dir == "ckpt/" { ckpts.clone() } else { self.store.list(&self.key(dir), None)? };
+            for m in metas {
+                rep.objects_seen += 1;
+                if live.contains(&m.key) || m.modified_ms >= cutoff {
+                    continue;
+                }
+                doomed.push((m.key, m.size));
+            }
+        }
+        // Temporary-file overflow: only abandoned ones (a day old).
+        let tmp_cutoff = now.saturating_sub(retention.max(Duration::from_secs(86_400)).as_millis() as u64);
+        for m in self.store.list(&format!("{}tmp/", self.cfg.prefix), None)? {
+            rep.objects_seen += 1;
+            if m.modified_ms < tmp_cutoff {
+                doomed.push((m.key, m.size));
+            }
+        }
+        // Make sure readers that were idle can find the newest version even
+        // if the log entries after theirs go away.
+        let newest = self.latest();
+        self.store.put(&self.key("latest"), hint_text(newest.version, newest.ckpt_ref()).into_bytes(), PutMode::Overwrite)?;
+        let results = par_map(doomed, self.cfg.upload_threads, |(k, size)| (self.store.delete(&k), size));
+        for (r, size) in results {
+            match r {
+                Ok(()) => {
+                    rep.objects_deleted += 1;
+                    rep.bytes_deleted += size;
+                }
+                Err(e) => {
+                    rep.delete_errors += 1;
+                    log::warn!("gc: delete failed: {e}");
+                }
+            }
+        }
+        self.stats.gc_runs.fetch_add(1, Relaxed);
+        Ok(rep)
+    }
+
+    fn maybe_auto_gc(&self) {
+        let every = self.cfg.gc_every_checkpoints as u64;
+        if every == 0 || self.stats.checkpoints.load(Relaxed) % every != 0 {
+            return;
+        }
+        let Some(me) = self.me.upgrade() else { return };
+        if self.gc_running.swap(true, Relaxed) {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("cloudsqlite-gc".into()).spawn(move || {
+            match me.gc(me.cfg.gc_retention) {
+                Ok(r) => log::info!("gc of {}: {r:?}", me.name),
+                Err(e) => log::warn!("gc of {} stopped: {e}", me.name),
+            }
+            me.gc_running.store(false, Relaxed);
+        });
+        if spawned.is_err() {
+            self.gc_running.store(false, Relaxed);
+        }
     }
 
     pub fn mark_stale(&self) {

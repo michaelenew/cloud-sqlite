@@ -1,6 +1,8 @@
 # cloud-sqlite: plan
 
-Status: proposal, December 2026. Nothing is built yet.
+Status: phases 0 to 3 are built and tested (see "Build status" below and
+README.md). This document is the design reasoning; it is kept as written,
+with deviations noted in the build status.
 
 ## The idea in one paragraph
 
@@ -269,6 +271,26 @@ lost commits and no inconsistent reads across thousands of randomised runs.
 
 **Phase 5: as needed.** Parallel build with atomic adoption, many writers,
 page differences, database branching.
+
+## Build status (December 2026)
+
+| Phase | State |
+|---|---|
+| 0. Spike | Done (`examples/spike.rs`). Commit point is SQLite's `COMMIT_PHASETWO` file control. SQLite's own test suite was not run; a differential fuzz test against stock SQLite stands in for it. |
+| 1. Simple, like SQLite | Done. Exit tests pass: a 2 GB database with 10 MiB of budgets (see README for figures), crash injection loses no acknowledged commit, a second writer is always rejected. |
+| 2. Speed | Mostly done: upper tree levels fetched in parallel on open (cold lookup in at most two round trips, measured), neighbour read-ahead kept compressed until used, parallel scan prefetch, early upload of large writes, temporary files overflowing to the bucket, garbage collection. Not done: the merge (compaction) job with table-aware layout, and comparison numbers against other projects. |
+| 3. Hardening | Done in-process: the fuzz test injects crashes, failed and ambiguous requests and garbage collection, and compares every result with stock SQLite. Tested against an S3 emulator, not yet against real S3. |
+| 4. Parallel reads | Not started. |
+
+Deviations from the text above:
+
+- Default page size is 8 KB, not 16 KB: SQLite's sector-size rule made 8 KB
+  the natural fit, and it can be set per database at creation.
+- Log entries hold their pages inline (one object per commit) unless the
+  transaction outgrew the write buffer, in which case pages were uploaded
+  early as segment objects.
+- The fixed retention window (default one hour) is what garbage collection
+  uses; the readers log is still future work.
 
 ## Open questions for the owner
 

@@ -32,13 +32,16 @@ impl From<&Loc> for Key {
 #[derive(Clone)]
 pub enum Entry {
     Page(Arc<[u8]>),
+    /// A page still in its stored (compressed) form: read ahead but not yet
+    /// used. Decoded on first use.
+    Raw(Arc<[u8]>),
     Leaf(Arc<Vec<Loc>>),
 }
 
 impl Entry {
     fn bytes(&self) -> usize {
         64 + match self {
-            Entry::Page(p) => p.len(),
+            Entry::Page(p) | Entry::Raw(p) => p.len(),
             Entry::Leaf(l) => l.len() * std::mem::size_of::<Loc>(),
         }
     }

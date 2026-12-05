@@ -1,7 +1,7 @@
 //! The VFS that SQLite sees: main database files backed by the engine,
 //! everything else (journals, temp files) backed by scratch files.
 
-use crate::engine::{Config, Database, Error, OPage, Overlay, Snapshot};
+use crate::engine::{Config, Database, Error, Overlay, Snapshot};
 use crate::scratch::{ScratchConfig, ScratchFile, ScratchStats, Spill};
 use crate::vfs::{self, FileImpl, LOCK_NONE, LOCK_RESERVED, LOCK_SHARED, SQLITE_IOERR, SQLITE_OK, VfsImpl};
 use libsqlite3_sys as ffi;
@@ -176,21 +176,18 @@ impl MainFile {
     fn page(&self, pgno: u32, out: &mut [u8]) -> Result<(), c_int> {
         let snap = self.snap();
         if let Some(o) = &self.overlay {
-            match o.pages.get(&pgno) {
-                Some(OPage::Mem(b)) => {
-                    out.copy_from_slice(b);
-                    return Ok(());
-                }
-                Some(OPage::Staged(l)) => {
-                    let p = self.db.fetch(l, pgno).map_err(|e| err_code(&e))?;
-                    out.copy_from_slice(&p);
-                    return Ok(());
-                }
-                None if pgno > o.min_size || pgno > o.size_pages => {
-                    out.fill(0);
-                    return Ok(());
-                }
-                None => {}
+            if let Some(b) = o.mem.get(&pgno) {
+                out.copy_from_slice(b);
+                return Ok(());
+            }
+            if let Some(l) = o.staged.get(pgno) {
+                let p = self.db.fetch(l, pgno).map_err(|e| err_code(&e))?;
+                out.copy_from_slice(&p);
+                return Ok(());
+            }
+            if pgno > o.min_size || pgno > o.size_pages {
+                out.fill(0);
+                return Ok(());
             }
         }
         self.db.read_page(&snap, pgno, out).map_err(|e| {
@@ -290,9 +287,10 @@ impl FileImpl for MainFile {
         let o = self.overlay();
         o.touched = true;
         o.page_size = ps;
-        if let Some(OPage::Mem(old)) = o.pages.insert(pgno, OPage::Mem(data)) {
+        if let Some(old) = o.mem.insert(pgno, data) {
             o.mem_bytes -= old.len();
         }
+        o.staged.remove(pgno);
         o.mem_bytes += ps as usize;
         o.size_pages = o.size_pages.max(pgno);
         if o.mem_bytes > self.db.cfg.write_buffer_bytes {
@@ -318,12 +316,13 @@ impl FileImpl for MainFile {
         }
         o.size_pages = n;
         o.min_size = o.min_size.min(n);
-        let drop: Vec<u32> = o.pages.keys().copied().filter(|p| *p > n).collect();
+        let drop: Vec<u32> = o.mem.keys().copied().filter(|p| *p > n).collect();
         for p in drop {
-            if let Some(OPage::Mem(b)) = o.pages.remove(&p) {
+            if let Some(b) = o.mem.remove(&p) {
                 o.mem_bytes -= b.len();
             }
         }
+        o.staged.truncate_above(n);
         SQLITE_OK
     }
 
@@ -387,6 +386,22 @@ impl FileImpl for MainFile {
                 Ok(s) => Ok(Some(s.version.to_string())),
                 Err(e) => Err(e.to_string()),
             }),
+            "cloudsqlite_gc" => {
+                let retention = match value {
+                    Some(v) => match v.trim().parse::<u64>() {
+                        Ok(secs) => std::time::Duration::from_secs(secs),
+                        Err(_) => return Some(Err("cloudsqlite_gc takes a retention in seconds".into())),
+                    },
+                    None => self.db.cfg.gc_retention,
+                };
+                Some(match self.db.gc(retention) {
+                    Ok(r) => Ok(Some(format!(
+                        "deleted={} bytes_deleted={} seen={} oldest_version_kept={} oldest_checkpoint_kept={} delete_errors={}",
+                        r.objects_deleted, r.bytes_deleted, r.objects_seen, r.oldest_version_kept, r.oldest_checkpoint_kept, r.delete_errors
+                    ))),
+                    Err(e) => Err(e.to_string()),
+                })
+            }
             "cloudsqlite_checkpoint" => Some(self.db.checkpoint_now().map(|_| None).map_err(|e| e.to_string())),
             "cloudsqlite_stats" => {
                 let s = &self.db.store.stats;
