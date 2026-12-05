@@ -1,9 +1,9 @@
 # cloud-sqlite
 
-SQLite whose database lives in an object-storage bucket (S3, Google Cloud
-Storage, Azure, R2, MinIO, or a local directory for testing). Any number of
+SQLite whose database lives in an object-storage bucket. Any number of
 machines can read it, one machine at a time writes it, and no machine needs a
-copy of the whole database on its disk or in memory.
+copy of the whole database on its disk or in memory. Which object stores have
+been tested, and how, is listed under [Object stores](#object-stores).
 
 It is a plug-in for unmodified SQLite (a "VFS", the interface SQLite uses for
 all file access), written in Rust. Your SQL, your indexes and your tools stay
@@ -63,6 +63,12 @@ let db = Connection::open_with_flags_and_vfs("shop", flags, "cloud").unwrap();
 db.execute_batch("CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, item TEXT)").unwrap();
 ```
 
+Google Cloud Storage and Azure are opened the same way with
+`cloudsqlite::s3::ObjStore::gcs("my-bucket")` and
+`cloudsqlite::s3::ObjStore::azure("my-container")`, taking credentials from
+the usual `GOOGLE_*` and `AZURE_*` environment variables. Any other client
+from the `object_store` library can be passed to `ObjStore::new`.
+
 A runnable version using a local directory as the bucket:
 `cargo run --release --example quickstart`.
 
@@ -88,6 +94,27 @@ transaction), `IOERR_IN_DOUBT` (the commit request failed in a way that does
 not tell whether it landed; reopen or `PRAGMA cloudsqlite_refresh` and look),
 and `IOERR_STORE` (the bucket could not be reached).
 
+## Object stores
+
+The design needs one thing from a store: an upload that succeeds only if
+the object does not exist yet. That single request is what makes exactly one
+of two racing writers win. A store without it is not safe to use.
+
+| Store | Constructor | Tested against | Result |
+|---|---|---|---|
+| In-memory (for tests) | `store::MemStore` | every test, with injected failures | passes |
+| Local directory | `store::FsStore` | quickstart example, memory-limits test | passes |
+| Amazon S3 API | `ObjStore::s3(bucket, None)` | moto 5.2 emulator (`tests/stores.rs`) | passes |
+| Azure Blob Storage | `ObjStore::azure(container)` | Azurite emulator (`tests/stores.rs`) | passes |
+| Google Cloud Storage | `ObjStore::gcs(bucket)` | **not run**: the fake-gcs-server emulator does not accept the upload method the client uses. The client does send the "only if absent" condition (`x-goog-if-generation-match: 0`). | untested |
+| Cloudflare R2, MinIO | `ObjStore::s3(bucket, Some(endpoint))` | not run (same client as S3; documented to support "only if absent", MinIO only in recent releases) | untested |
+
+None of these has been run against the real cloud services yet; only
+emulators. `tests/stores.rs` checks the store's behaviour, including that a
+second "create if absent" is refused, and then runs SQLite with two
+competing writers on it. Run it against your own bucket before relying on
+it (see [Running the tests](#running-the-tests)).
+
 ## What has been measured
 
 All figures are from the tests in this repository, run on one machine.
@@ -95,7 +122,7 @@ All figures are from the tests in this repository, run on one machine.
 | Claim | Evidence |
 |---|---|
 | Same results as stock SQLite | `tests/fuzz.rs`: random transactions run on both and compared after every few, including on freshly started machines, with simulated crashes, injected bucket failures, commits whose outcome is unknown, garbage collection with zero retention, and read transactions held open on other machines. Half the seeds run in WAL mode, some with the held reader on the writer's own machine. The last batch of 180 seeds: about 5,800 commits, 900 crashes, 1,700 transactions aborted by injected failures, 196 commits of unknown outcome, 950 garbage collections, 600 held read transactions verified. No difference found. |
-| Exactly one of two racing writers wins | `tests/multi.rs` (in-memory bucket) and `tests/s3.rs` (S3 protocol, against the moto S3 emulator) |
+| Exactly one of two racing writers wins | `tests/multi.rs` (in-memory bucket) and `tests/stores.rs` (against the moto S3 and Azurite Azure emulators) |
 | Readers never see a half-applied transaction | `tests/multi.rs`: concurrent readers check a bank total that every transaction preserves |
 | Memory stays bounded on databases far larger than it | `tests/limits.rs` with `LIMITS_ROWS=1000000`: a 1,968 MiB database with 10 MiB of cache and buffers. Worst phase grew the process by 38.5 MiB (bulk load of all 2 GB in one transaction); full scan 14 MiB, full sort 9 MiB, lookups 3 MiB |
 | Cold lookups cost at most two round trips after warm-up | `tests/perf.rs` with 20 ms per request: 27 ms per cold lookup on a 4-level index (worst case 2 requests), against 40 ms and up to 5 requests without warm-up |
@@ -149,7 +176,10 @@ LIMITS_ROWS=1000000 cargo test --release --test limits -- --nocapture   # LIMITS
 PERF_ROWS=200000 PERF_LATENCY_MS=20 cargo test --release --test perf -- --nocapture
 cargo run --release --example spike                   # the original feasibility probe
 
-# Against a real or emulated S3 bucket:
-S3_TEST_ENDPOINT=http://127.0.0.1:5055 S3_TEST_BUCKET=csq \
-  cargo test --release --features s3 --test s3 -- --nocapture
+# Against a real or emulated object store (the bucket or container must exist):
+S3_TEST_BUCKET=csq S3_TEST_ENDPOINT=http://127.0.0.1:5055 \
+  cargo test --release --features s3 --test stores -- --nocapture   # S3 / MinIO / R2 / moto
+GCS_TEST_BUCKET=csq cargo test --release --features s3 --test stores -- --nocapture
+AZURE_TEST_CONTAINER=csq AZURE_STORAGE_USE_EMULATOR=true \
+  cargo test --release --features s3 --test stores -- --nocapture   # Azurite
 ```

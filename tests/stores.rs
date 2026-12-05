@@ -1,5 +1,10 @@
-//! Against a real S3 API (moto, MinIO, AWS...). Skipped unless S3_TEST_ENDPOINT
-//! and S3_TEST_BUCKET are set; credentials from the AWS_* environment.
+//! Against a real object store or an emulator. Skipped unless one of these
+//! is set:
+//!
+//! * `S3_TEST_BUCKET` (+ `S3_TEST_ENDPOINT` for non-AWS services such as
+//!   moto, MinIO or R2): S3, credentials from the `AWS_*` environment;
+//! * `GCS_TEST_BUCKET`: Google Cloud Storage, credentials from `GOOGLE_*`;
+//! * `AZURE_TEST_CONTAINER`: Azure Blob Storage, credentials from `AZURE_*`.
 #![cfg(feature = "s3")]
 
 mod common;
@@ -9,15 +14,23 @@ use common::*;
 use std::sync::Arc;
 
 fn store() -> Option<(Arc<dyn Store>, String)> {
-    let ep = std::env::var("S3_TEST_ENDPOINT").ok()?;
-    let bucket = std::env::var("S3_TEST_BUCKET").ok()?;
-    let s = cloudsqlite::s3::ObjStore::s3(&bucket, Some(&ep)).unwrap();
+    use cloudsqlite::s3::ObjStore;
+    let var = |k: &str| std::env::var(k).ok();
+    let s: Arc<dyn Store> = if let Some(b) = var("S3_TEST_BUCKET") {
+        ObjStore::s3(&b, var("S3_TEST_ENDPOINT").as_deref()).unwrap()
+    } else if let Some(b) = var("GCS_TEST_BUCKET") {
+        ObjStore::gcs(&b).unwrap()
+    } else if let Some(c) = var("AZURE_TEST_CONTAINER") {
+        ObjStore::azure(&c).unwrap()
+    } else {
+        return None;
+    };
     Some((s, format!("run-{:08x}/", rand::random::<u32>())))
 }
 
 #[test]
 fn store_contract() {
-    let Some((s, p)) = store() else { return eprintln!("S3_TEST_ENDPOINT not set: skipped") };
+    let Some((s, p)) = store() else { return eprintln!("no test bucket configured: skipped") };
     let k = format!("{p}a/one");
     s.put(&k, b"hello world".to_vec(), PutMode::Create).unwrap();
     assert_eq!(s.put(&k, b"again".to_vec(), PutMode::Create), Err(StoreError::AlreadyExists), "create-only must refuse an existing key");
@@ -38,8 +51,8 @@ fn store_contract() {
 }
 
 #[test]
-fn sqlite_on_s3() {
-    let Some((s, p)) = store() else { return eprintln!("S3_TEST_ENDPOINT not set: skipped") };
+fn sqlite_on_the_store() {
+    let Some((s, p)) = store() else { return eprintln!("no test bucket configured: skipped") };
     let a = Machine::new(s.clone(), |c| {
         c.prefix = p.clone();
         c.write_buffer_bytes = 256 << 10;

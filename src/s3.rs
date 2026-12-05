@@ -1,5 +1,9 @@
 //! Real object stores (S3 and S3-compatible, Google Cloud Storage, Azure)
 //! through the `object_store` crate. Enabled with the `s3` feature.
+//!
+//! The one hard requirement on a store is an upload that succeeds only if
+//! the object does not exist yet: it is how exactly one of two racing
+//! writers wins. `tests/stores.rs` checks it against a given bucket.
 
 use crate::store::{ObjectMeta, PutMode, Result, Store, StoreError};
 use futures::TryStreamExt;
@@ -25,6 +29,25 @@ impl ObjStore {
         if let Some(e) = endpoint {
             b = b.with_endpoint(e).with_allow_http(e.starts_with("http://")).with_virtual_hosted_style_request(false);
         }
+        Ok(Self::new(Arc::new(b.build().map_err(|e| e.to_string())?)))
+    }
+
+    /// Google Cloud Storage. Credentials come from the usual `GOOGLE_*`
+    /// environment variables (for example `GOOGLE_SERVICE_ACCOUNT` naming a
+    /// service-account file). For an emulator, pass a service-account key
+    /// with `"disable_oauth": true` and `"gcs_base_url"` in
+    /// `GOOGLE_SERVICE_ACCOUNT_KEY`.
+    pub fn gcs(bucket: &str) -> std::result::Result<Arc<ObjStore>, String> {
+        let b = object_store::gcp::GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
+        Ok(Self::new(Arc::new(b.build().map_err(|e| e.to_string())?)))
+    }
+
+    /// An Azure Blob Storage container. Account and credentials come from
+    /// the usual `AZURE_*` environment variables (for example
+    /// `AZURE_STORAGE_ACCOUNT_NAME` and `AZURE_STORAGE_ACCOUNT_KEY`). Set
+    /// `AZURE_STORAGE_USE_EMULATOR=true` for the Azurite emulator.
+    pub fn azure(container: &str) -> std::result::Result<Arc<ObjStore>, String> {
+        let b = object_store::azure::MicrosoftAzureBuilder::from_env().with_container_name(container);
         Ok(Self::new(Arc::new(b.build().map_err(|e| e.to_string())?)))
     }
 
