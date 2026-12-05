@@ -118,8 +118,11 @@ impl Database {
         const MAX_READ: u32 = 1 << 20;
         let mut locs = vec![];
         for &p in pages {
+            // Already cached pages are marked recently used: a scan makes
+            // the pages behind it the most recent, so without this the
+            // pages just ahead of it would be the first to be evicted.
             if let Ok(Some(l)) = self.locate(snap, p)
-                && !self.cache.contains(&Key::from(&l))
+                && !self.cache.touch(&Key::from(&l))
             {
                 locs.push((p, l));
             }
@@ -511,21 +514,32 @@ impl Database {
                 rd.add(s);
             }
         }
-        let mut expected = false;
-        for s in &mut rd.streams {
+        let mut expected = None;
+        for (i, s) in rd.streams.iter_mut().enumerate() {
             if s.consume(pgno) {
                 s.top_up(self, snap);
-                expected = true;
+                expected = Some(i);
                 break;
             }
         }
+        let loc = self.locate(snap, pgno)?;
+        let missing = loc.is_some_and(|l| {
+            let k = Key::from(&l);
+            !self.cache.contains(&k) && !self.fetcher.in_flight(&k)
+        });
+        if missing && let Some(i) = expected {
+            // Requested (or found cached) earlier, but evicted before SQLite
+            // got to it: the cache is under pressure. Request again what the
+            // stream still has ahead.
+            let ahead: Vec<u32> = rd.streams[i].ahead.iter().copied().collect();
+            self.request(snap, &ahead);
+        }
         rd.streams.retain(|s| !s.finished());
-        let Some(loc) = self.locate(snap, pgno)? else {
+        let Some(loc) = loc else {
             out.fill(0);
             return Ok(());
         };
-        let k = Key::from(&loc);
-        if !expected && !self.cache.contains(&k) && !self.fetcher.in_flight(&k) {
+        if missing && expected.is_none() {
             self.on_leaf_miss(rd, snap, pgno, max);
         }
         let p = self.fetch(&loc, pgno)?;

@@ -29,8 +29,11 @@ See [PLAN.md](PLAN.md) for the design reasoning.
 4. **Reads are fetched lazily and cached in a bounded buffer**, the way SQLite
    buffers disk reads: only the pages a query touches cross the network.
    Opening a database fetches the upper levels of every index in parallel so
-   a cold lookup costs at most two round trips. Scans are detected and
-   prefetched in parallel. Temporary files (sorts, big joins) spill to local
+   a cold lookup costs at most two round trips. Scans are fetched ahead in
+   tree order: the VFS asks SQLite's query plan which tables and indexes a
+   statement will read from start to end, and also spots a scan from the
+   pattern of pages SQLite asks for. Merging stores each table's pages
+   together, so a scan reads few, large objects. Temporary files (sorts, big joins) spill to local
    disk or to the bucket instead of growing in memory.
 5. **The writer keeps the bucket tidy.** Every so often it writes a
    checkpoint (a compact page map), merges small objects into large sorted
@@ -76,7 +79,17 @@ Useful settings on `Config` (all have defaults): `mem_cache_bytes`,
 `disk_cache`, `write_buffer_bytes`, `scratch_mem_bytes`, `scratch_dir`,
 `read_only`, `refresh_interval`, `gc_retention` (extra history to keep,
 zero by default), `gc_grace`, `reader_lease`, `tracker_interval`,
-`checkpoint_log_entries`, `merge_below_bytes`.
+`checkpoint_log_entries`, `merge_below_bytes`, `read_ahead` (on by
+default), `fetch_threads` (16), `relayout_min_leaves` (64: tables with at
+least this many leaf pages get regrouped by merging when they are scattered).
+
+Read-ahead installs a statement hook (`sqlite3_trace_v2`) on each
+connection that uses the VFS, to learn which statements are about to run.
+If your own code calls `sqlite3_trace_v2` on such a connection, it replaces
+the hook: results stay correct but scans are then found only from the page
+pattern. The hook plans each statement once (cached) on a separate
+read-only connection, so it never changes `changes()`,
+`last_insert_rowid()` or error messages on yours.
 
 Extra pragmas:
 
@@ -126,6 +139,7 @@ All figures are from the tests in this repository, run on one machine.
 | Readers never see a half-applied transaction | `tests/multi.rs`: concurrent readers check a bank total that every transaction preserves |
 | Memory stays bounded on databases far larger than it | `tests/limits.rs` with `LIMITS_ROWS=1000000`: a 1,968 MiB database with 10 MiB of cache and buffers. Worst phase grew the process by 38.5 MiB (bulk load of all 2 GB in one transaction); full scan 14 MiB, full sort 9 MiB, lookups 3 MiB |
 | Cold lookups cost at most two round trips after warm-up | `tests/perf.rs` with 20 ms per request: 27 ms per cold lookup on a 4-level index (worst case 2 requests), against 40 ms and up to 5 requests without warm-up |
+| Scans of scattered tables are fetched in tree order | `tests/prefetch.rs` with 20 ms per request, 60,000 rows: a cold scan of a table whose pages are scattered by inserts went from 2,067 ms to 334 ms, and to 122 ms (15 requests) once merging regrouped it. Cold point lookups start no read-ahead. A bank stress test with injected failures (110,668 checked scans) found no wrong total with read-ahead on |
 | Scans stream quickly | `tests/perf.rs`: a cold full scan of a 139 MiB table at 144 MiB/s with 20 ms per request (6 MiB/s before parallel prefetch) |
 | Garbage collection never deletes what a reader still uses | `tests/gc.rs` (pinned, heartbeating, expired and starting-up readers), plus collection with zero retention inside the fuzz test. Deliberately broken collectors were each caught |
 | Merging turns many small objects into few large ones | `tests/merge.rs`: 162 objects holding a table became 1; a cold full scan went from 229 requests to 16. Two planted merge bugs were caught |
@@ -167,8 +181,7 @@ Comparison with stock SQLite and DuckDB, on local disk and on an S3 bucket:
   transaction is not atomic across them.
 - SQLite's own test suite has not been run against this VFS; the
   differential fuzz test stands in for it.
-- Not yet built: table-aware layout of merged objects, parallel query
-  execution across machines.
+- Not yet built: parallel query execution across machines.
 
 ## Running the tests
 

@@ -204,9 +204,29 @@ fn writes(cx: &Ctx, c: &Conn, duck: bool) {
     }
     emit(s, "small_updates", ms(t.elapsed()) / n as f64, ",\"per\":\"commit\"");
 
+    let stats = |when: &str| {
+        if let (Ok(_), Conn::Lite(l)) = (std::env::var("BENCH_STATS"), c) {
+            let s: String = l.query_row("PRAGMA cloudsqlite_stats", [], |r| r.get(0)).unwrap_or_default();
+            eprintln!("stats {when}: {s}");
+        }
+    };
+    stats("before bulk update");
     let t = Instant::now();
     c.batch("UPDATE orders SET price = price * 1.01 WHERE id % 10 = 0");
+    stats("after bulk update");
     emit(s, "bulk_update_10pct", ms(t.elapsed()), "");
+
+    // Reference experiment, not a feature: indexes that hold every column
+    // the analytic queries read, so those queries never touch full rows.
+    if std::env::var("COVERING").as_deref() == Ok("1") {
+        let t = Instant::now();
+        c.batch(
+            "CREATE INDEX orders_status_cover ON orders(status, qty, price);
+             CREATE INDEX orders_created ON orders(created_at);
+             CREATE INDEX orders_customer_cover ON orders(customer_id, qty, price);",
+        );
+        emit(s, "covering_index_build", ms(t.elapsed()), "");
+    }
 }
 
 /// Reads. `open` returns a fresh instance with nothing cached in-process.
@@ -289,6 +309,9 @@ fn cloud_open(cx: &Ctx, store: Arc<dyn cloudsqlite::store::Store>, n: &std::sync
     }
     if let Ok(mb) = std::env::var("CACHE_MB") {
         cfg.mem_cache_bytes = mb.parse::<usize>().unwrap() << 20;
+    }
+    if std::env::var("READ_AHEAD").as_deref() == Ok("0") {
+        cfg.read_ahead = false;
     }
     MACHINES.lock().unwrap().push(cloudsqlite::register(&name, cfg).unwrap());
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;

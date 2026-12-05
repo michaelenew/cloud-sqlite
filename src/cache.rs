@@ -102,6 +102,18 @@ impl MemCache {
         self.disk.as_ref().is_some_and(|d| d.contains(k))
     }
 
+    /// Whether `k` is cached. If it is in memory, mark it recently used, so
+    /// that a page read ahead of time stays until it is read. Counts no hit.
+    pub fn touch(&self, k: &Key) -> bool {
+        {
+            let mut i = self.inner.lock();
+            if i.hot.promote(k) || i.cold.promote(k) {
+                return true;
+            }
+        }
+        self.disk.as_ref().is_some_and(|d| d.contains(k))
+    }
+
     pub fn get(&self, k: &Key) -> Option<Entry> {
         {
             let mut i = self.inner.lock();

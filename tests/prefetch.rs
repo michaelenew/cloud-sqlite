@@ -322,3 +322,40 @@ fn hints_follow_schema_changes() {
     let s2: i64 = c.query_row("SELECT count(pad) FROM b", [], |r| r.get(0)).unwrap();
     assert_eq!((s1, s2), (5000, 5000));
 }
+
+/// A scan on a machine whose cache is full of the table: the pages a
+/// stream finds cached when it plans ahead must still be there when SQLite
+/// reaches them. (They are the oldest in the cache, so a scan that makes
+/// the pages behind it the most recent would evict exactly them, and every
+/// one would then cost SQLite a round trip of its own.)
+#[test]
+fn full_cache_scan_keeps_pages_ahead() {
+    let rows = env("FULLCACHE_ROWS", 250_000);
+    let store = mem();
+    let m = Machine::new(store.clone(), |c| {
+        c.mem_cache_bytes = 4 << 20;
+        c.write_buffer_bytes = 4 << 20;
+        c.gc_every_checkpoints = 0;
+    });
+    let c = m.open("f");
+    c.execute_batch(&format!(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b REAL, note TEXT);
+         INSERT INTO t SELECT x, x % 10, (x * 31) % 10000 / 100.0, 'note ' || x
+           FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<{rows}) SELECT x FROM c);"
+    ))
+    .unwrap();
+    // Small commits spread some leaves over many small objects.
+    for i in 0..300u64 {
+        c.execute("UPDATE t SET a = a + 1 WHERE id = ?1", [((i * 2654435761) % rows + 1) as i64]).unwrap();
+    }
+    let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+    let db = m.vfs.database("f").unwrap();
+    store.set_faults(Faults { latency: Duration::from_millis(20), ..Default::default() });
+    let (g0, f0) = (db.store.stats.gets.load(Relaxed), db.stats.page_fetches.load(Relaxed));
+    let t = Instant::now();
+    c.execute_batch("UPDATE t SET b = b * 1.01 WHERE id % 10 = 0").unwrap();
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let (gets, waits) = (db.store.stats.gets.load(Relaxed) - g0, db.stats.page_fetches.load(Relaxed) - f0);
+    println!("full-cache update over {pages} pages: {ms:.0} ms, {gets} requests, {waits} fetched while SQLite waited");
+    assert!(waits <= 10, "{waits} pages fetched one at a time while SQLite waited");
+}
