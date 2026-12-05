@@ -7,6 +7,7 @@
 //! // Then open "mydb" with SQLite using the VFS named "cloud".
 //! ```
 
+pub mod btree;
 pub mod cache;
 pub mod cloudvfs;
 pub mod engine;

@@ -50,6 +50,9 @@ pub struct Config {
     pub checkpoint_pages: usize,
     pub upload_threads: usize,
     pub commit_retries: u32,
+    /// On open, fetch the page map and every b-tree interior page in the
+    /// background, so cold lookups cost about one round trip.
+    pub warm_on_open: bool,
 }
 
 impl Config {
@@ -71,6 +74,7 @@ impl Config {
             checkpoint_pages: 50_000,
             upload_threads: 8,
             commit_retries: 3,
+            warm_on_open: true,
         }
     }
 }
@@ -164,6 +168,8 @@ pub struct DbStats {
     pub refreshes: AtomicU64,
     pub staged_pages: AtomicU64,
     pub page_fetches: AtomicU64,
+    /// Pages brought in by sequential-scan prefetch.
+    pub prefetched_pages: AtomicU64,
 }
 
 struct DbState {
@@ -183,6 +189,8 @@ pub struct Database {
     pub locks: crate::lock::LockTable,
     hint_tx: Mutex<mpsc::Sender<u64>>,
     pub stats: DbStats,
+    /// Scan detector: the last missed page and the current prefetch window.
+    scan: Mutex<(u32, u32)>,
 }
 
 fn page_is_hot(pgno: u32, p: &[u8]) -> bool {
@@ -250,12 +258,26 @@ impl Database {
             locks: Default::default(),
             hint_tx: Mutex::new(tx),
             stats: Default::default(),
+            scan: Mutex::new((0, 0)),
         });
         let snap = db.load_latest()?;
         let mut st = db.st.lock();
         st.latest = Arc::new(snap);
         st.checked = Some(Instant::now());
         drop(st);
+        if db.cfg.warm_on_open {
+            let d = db.clone();
+            std::thread::Builder::new()
+                .name("cloudsqlite-warm".into())
+                .spawn(move || {
+                    let s = d.latest();
+                    match d.warm(&s) {
+                        Ok(n) => log::debug!("warmed {n} interior pages of {}", d.name),
+                        Err(e) => log::warn!("warm-up of {} stopped: {e}", d.name),
+                    }
+                })
+                .expect("spawn");
+        }
         Ok(db)
     }
 
@@ -467,16 +489,165 @@ impl Database {
         Ok(page)
     }
 
+    pub fn page_arc(&self, snap: &Snapshot, pgno: u32) -> Result<Option<Arc<[u8]>>> {
+        match self.locate(snap, pgno)? {
+            None => Ok(None),
+            Some(l) => self.fetch(&l, pgno).map(Some),
+        }
+    }
+
+    /// Fetch the manifest leaves and the interior pages of every b-tree of
+    /// `snap`, level by level and in parallel, while they fit in the hot
+    /// share of the cache. Returns the number of b-tree pages fetched.
+    pub fn warm(&self, snap: &Snapshot) -> Result<usize> {
+        let t = self.cfg.upload_threads;
+        let limit = self.cache.budget() / 2;
+        let mut bytes = 0usize;
+        if let Some(root) = &snap.ckpt {
+            let per = LEAF_SPAN as usize * std::mem::size_of::<Loc>() + 64;
+            let leaves: Vec<Loc> = root.leaves.iter().filter(|l| l.len > 0).copied().take(limit / 2 / per).collect();
+            bytes += leaves.len() * per;
+            for r in par_map(leaves, t, |l| self.load_leaf(&l)) {
+                r?;
+            }
+        }
+        let Some(p1) = self.page_arc(snap, 1)? else { return Ok(0) };
+        let usable = crate::btree::usable_size(&p1);
+        // The schema is itself a b-tree rooted at page 1; it is small.
+        let mut roots = vec![1u32];
+        let mut stack = vec![(1u32, p1)];
+        while let Some((pg, data)) = stack.pop() {
+            match crate::btree::children(pg, &data) {
+                Some(ch) => {
+                    for (c, d) in par_map(ch, t, |c| (c, self.page_arc(snap, c))) {
+                        if let Some(d) = d? {
+                            stack.push((c, d));
+                        }
+                    }
+                }
+                None => roots.extend(crate::btree::schema_roots(pg, &data, usable)),
+            }
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        let mut level = roots;
+        let mut fetched = 0;
+        while !level.is_empty() && bytes < limit {
+            let mut below: Vec<Vec<u32>> = vec![];
+            for (p, d) in par_map(level, t, |p| (p, self.page_arc(snap, p))) {
+                let Some(d) = d? else { continue };
+                fetched += 1;
+                bytes += d.len();
+                if let Some(ch) = crate::btree::children(p, &d) {
+                    below.push(ch);
+                }
+            }
+            // All children of a page sit at the same depth: if the first
+            // one is a leaf, they all are, and the walk stops there.
+            let firsts: Vec<u32> = below.iter().map(|c| c[0]).collect();
+            let mut next = vec![];
+            for ((p, d), ch) in par_map(firsts, t, |p| (p, self.page_arc(snap, p))).into_iter().zip(below) {
+                if let Some(d) = d?
+                    && crate::btree::is_interior(p, &d)
+                {
+                    next.extend(ch);
+                }
+            }
+            level = next;
+        }
+        Ok(fetched)
+    }
+
     /// Copy page `pgno` of `snap` into `out` (zeros if absent).
     pub fn read_page(&self, snap: &Snapshot, pgno: u32, out: &mut [u8]) -> Result<()> {
         match self.locate(snap, pgno)? {
             None => out.fill(0),
             Some(loc) => {
+                if self.cache.get(&Key::from(&loc)).is_none() {
+                    self.on_miss(snap, pgno);
+                }
                 let p = self.fetch(&loc, pgno)?;
                 out.copy_from_slice(&p[..out.len()]);
             }
         }
         Ok(())
+    }
+
+    /// Called on a cache miss. Misses that march forward through the page
+    /// numbers are a scan: fetch the next stretch of pages with parallel
+    /// range reads, doubling the stretch each time, up to a quarter of the
+    /// cache. A random lookup prefetches nothing.
+    fn on_miss(&self, snap: &Snapshot, pgno: u32) {
+        let ps = snap.page_size.max(512) as usize;
+        let max_window = ((self.cache.budget() / 4) / ps).max(1) as u32;
+        let window = {
+            let mut sc = self.scan.lock();
+            let (last, w) = *sc;
+            let seq = last != 0 && pgno > last && pgno - last <= w.max(64) + 64;
+            let w = if seq { (w.max((self.cfg.read_ahead_bytes / ps) as u32) * 2).min(max_window) } else { 0 };
+            *sc = (pgno, w);
+            w
+        };
+        if window > 1 {
+            if let Err(e) = self.prefetch(snap, pgno, window) {
+                log::debug!("prefetch from page {pgno} failed: {e}");
+            }
+        }
+    }
+
+    /// Fetch pages `from .. from+n` of `snap` that are not cached, grouping
+    /// neighbours stored next to each other into one range read each, and
+    /// running the reads in parallel.
+    pub fn prefetch(&self, snap: &Snapshot, from: u32, n: u32) -> Result<usize> {
+        const GAP: u32 = 32 << 10;
+        const MAX_READ: u32 = 1 << 20;
+        let end = from.saturating_add(n).min(snap.db_pages + 1);
+        let mut locs: Vec<(u32, Loc)> = vec![];
+        for p in from..end {
+            if let Some(l) = self.locate(snap, p)?
+                && self.cache.get(&Key::from(&l)).is_none()
+            {
+                locs.push((p, l));
+            }
+        }
+        locs.sort_by_key(|(_, l)| (l.obj.0, l.off));
+        // Runs: (object, start offset, end offset).
+        let mut runs: Vec<(ObjRef, u32, u32)> = vec![];
+        for (_, l) in &locs {
+            match runs.last_mut() {
+                Some((o, s, e)) if *o == l.obj && l.off >= *e && l.off - *e <= GAP && l.off + l.len - *s <= MAX_READ => {
+                    *e = l.off + l.len;
+                }
+                _ => runs.push((l.obj, l.off, l.off + l.len)),
+            }
+        }
+        let wanted: std::collections::HashSet<(u64, u32)> = locs.iter().map(|(_, l)| (l.obj.0, l.off)).collect();
+        let got = par_map(runs, self.cfg.upload_threads, |(obj, s, e)| -> Result<usize> {
+            let b = self.store.get_range(&self.key(&obj.key()), s as u64, e as u64)?;
+            let mut pos = 0usize;
+            let mut k = 0;
+            while let Some(len) = format::blob_len(&b[pos..]) {
+                if pos + len > b.len() {
+                    break;
+                }
+                let off = s + pos as u32;
+                if wanted.contains(&(obj.0, off))
+                    && let Ok((np, nb, _)) = format::decode_page(&b[pos..pos + len])
+                {
+                    let hot = page_is_hot(np, &nb);
+                    self.cache.insert(Key { obj, off }, Entry::Page(nb.into()), hot);
+                    k += 1;
+                }
+                pos += len;
+            }
+            Ok(k)
+        });
+        let mut total = 0;
+        for g in got {
+            total += g?;
+        }
+        self.stats.prefetched_pages.fetch_add(total as u64, Relaxed);
+        Ok(total)
     }
 
     // ----- writing ---------------------------------------------------------
