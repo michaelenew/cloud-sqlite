@@ -155,9 +155,35 @@ fn put_loc(v: &mut Vec<u8>, l: &Loc) {
 // [magic u8][codec u8][pgno u32][raw_len u32][stored_len u32][crc32 u32][payload]
 // The crc covers the uncompressed page, so it also checks decompression.
 
+thread_local! {
+    // Creating a zstd context costs more than compressing one page: reuse.
+    static COMP: std::cell::RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> = const { std::cell::RefCell::new(None) };
+    static DECOMP: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn compress(page: &[u8], level: i32) -> Option<Vec<u8>> {
+    COMP.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.as_ref().is_none_or(|(l, _)| *l != level) {
+            *c = Some((level, zstd::bulk::Compressor::new(level).ok()?));
+        }
+        c.as_mut().unwrap().1.compress(page).ok()
+    })
+}
+
+fn decompress(b: &[u8], cap: usize) -> std::io::Result<Vec<u8>> {
+    DECOMP.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.is_none() {
+            *d = Some(zstd::bulk::Decompressor::new()?);
+        }
+        d.as_mut().unwrap().decompress(b, cap)
+    })
+}
+
 pub fn encode_page(pgno: u32, page: &[u8], level: i32, out: &mut Vec<u8>) {
     let crc = crc32(page);
-    let compressed = if level > 0 { zstd::bulk::compress(page, level).ok() } else { None };
+    let compressed = if level > 0 { compress(page, level) } else { None };
     let (codec, payload): (u8, &[u8]) = match &compressed {
         Some(c) if c.len() + 64 < page.len() => (1, c),
         _ => (0, page),
@@ -188,7 +214,7 @@ pub fn decode_page(b: &[u8]) -> R<(u32, Vec<u8>, usize)> {
     let payload = &b[BLOB_HEADER..total];
     let page = match b[1] {
         0 => payload.to_vec(),
-        1 => zstd::bulk::decompress(payload, raw_len).map_err(|e| FormatError::Corrupt(e.to_string()))?,
+        1 => decompress(payload, raw_len).map_err(|e| FormatError::Corrupt(e.to_string()))?,
         c => return corrupt(format!("unknown codec {c}")),
     };
     if page.len() != raw_len || crc32(&page) != crc {
@@ -382,7 +408,7 @@ pub fn decode_leaf(b: &[u8]) -> R<Vec<Loc>> {
     }
     let crc = u32::from_le_bytes(b[..4].try_into().unwrap());
     let n = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
-    let raw = zstd::bulk::decompress(&b[8..], n * 16).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+    let raw = decompress(&b[8..], n * 16).map_err(|e| FormatError::Corrupt(e.to_string()))?;
     if raw.len() != n * 16 || crc32(&raw) != crc {
         return corrupt("leaf checksum mismatch");
     }

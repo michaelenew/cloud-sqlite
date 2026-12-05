@@ -414,9 +414,14 @@ impl FileImpl for MainFile {
     }
 
     fn sector_size(&self) -> c_int {
-        // SQLite picks the default page size for new databases from this
-        // (capped at 8 KiB): bigger pages mean fewer round trips.
-        8192
+        // SQLite reads this when a connection opens. For a new database it
+        // sets the default page size (capped at 8 KiB): bigger pages mean
+        // fewer round trips. For an existing one, match its page size, or
+        // SQLite journals every page sharing a "sector" on each write.
+        match self.db.latest().page_size {
+            0 => 8192,
+            ps => ps.clamp(512, 65536) as c_int,
+        }
     }
 
     fn device_characteristics(&self) -> c_int {

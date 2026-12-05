@@ -450,9 +450,11 @@ impl Database {
         }
         let page: Arc<[u8]> = page.into();
         self.cache.insert(k, Entry::Page(page.clone()), page_is_hot(pgno, &page));
-        // Neighbours that came along with the read.
+        // Neighbours that came along with the read: keep them, but never
+        // let read-ahead push out more than a quarter of the cache.
+        let limit = b.len().min(loc.len as usize + self.cache.budget() / 4);
         while let Some(n) = format::blob_len(&b[pos..]) {
-            if pos + n > b.len() {
+            if pos + n > limit {
                 break;
             }
             let nk = Key { obj: loc.obj, off: loc.off + pos as u32 };
