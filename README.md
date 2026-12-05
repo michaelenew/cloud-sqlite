@@ -86,10 +86,10 @@ All figures are from the tests in this repository, run on one machine.
 
 | Claim | Evidence |
 |---|---|
-| Same results as stock SQLite | `tests/fuzz.rs`: random transactions run on both and compared after every few, including on freshly started machines. Across 180 seeds: over 5,400 commits, about 790 simulated crashes, 1,700 transactions aborted by injected bucket failures, 105 commits whose outcome was unknown, 574 garbage collections deleting 58,000 objects. No difference found. |
+| Same results as stock SQLite | `tests/fuzz.rs`: random transactions run on both and compared after every few, including on freshly started machines. Across 240 seeds: about 7,400 commits, 1,100 simulated crashes, 2,400 transactions aborted by injected bucket failures, 139 commits whose outcome was unknown, 935 garbage collections deleting 90,000 objects. No difference found. |
 | Exactly one of two racing writers wins | `tests/multi.rs` (in-memory bucket) and `tests/s3.rs` (S3 protocol, against the moto S3 emulator) |
 | Readers never see a half-applied transaction | `tests/multi.rs`: concurrent readers check a bank total that every transaction preserves |
-| Memory stays bounded on databases far larger than it | `tests/limits.rs`: a 197 MiB database with 10 MiB of cache and buffers: the worst phase (bulk load, index build, full scan, sort, lookups) grew the process by 27 MiB; see below for the 2 GB run |
+| Memory stays bounded on databases far larger than it | `tests/limits.rs` with `LIMITS_ROWS=1000000`: a 1,968 MiB database with 10 MiB of cache and buffers. Worst phase grew the process by 38.5 MiB (bulk load of all 2 GB in one transaction); full scan 14 MiB, full sort 9 MiB, lookups 3 MiB |
 | Cold lookups cost at most two round trips after warm-up | `tests/perf.rs` with 20 ms per request: 27 ms per cold lookup on a 4-level index (worst case 2 requests), against 40 ms and up to 5 requests without warm-up |
 | Scans stream quickly | `tests/perf.rs`: a cold full scan of a 139 MiB table at 144 MiB/s with 20 ms per request (6 MiB/s before parallel prefetch) |
 | Garbage collection never deletes what a retained version needs | `tests/gc.rs`, plus garbage collection with zero retention inside the fuzz test. Two deliberately broken versions of the collector were each caught |
@@ -103,8 +103,14 @@ All figures are from the tests in this repository, run on one machine.
 - **Page size is fixed at creation** (8 KB by default for new databases).
 - **Checkpoints run inside the commit that triggers them**, adding latency to
   one commit in every 64 or so.
-- **The writer's list of pages changed since the last checkpoint is held in
-  memory** (a few bytes per page), bounded by the checkpoint thresholds.
+- **A write transaction keeps an index of the pages it changed in memory**,
+  about 20 bytes per page, plus about 100 bytes per page briefly while it
+  commits: roughly 30 MB for a 2 GB transaction. Page contents themselves
+  are uploaded as the transaction runs.
+- **Rewriting a large table in one transaction is slow with tiny caches**:
+  rewriting all 2 GB with 4 MB of cache took about two minutes against a
+  local-disk bucket, because SQLite keeps re-reading index pages that no
+  longer fit in its cache.
 - **A read transaction longer than the garbage-collection retention** (one
   hour by default) can fail with an I/O error once its pages are deleted.
 - **Bucket space grows until garbage collection runs**: with the default
