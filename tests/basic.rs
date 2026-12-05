@@ -53,3 +53,34 @@ fn read_only_machine_cannot_write() {
     assert_eq!(n, 1);
     assert!(c.execute("INSERT INTO t VALUES(2)", []).is_err());
 }
+
+#[test]
+fn in_doubt_commit_that_landed_is_seen_after_refresh() {
+    use cloudsqlite::store::Faults;
+    let store = mem();
+    let m = Machine::new(store.clone(), |c| c.commit_retries = 1);
+    let c = m.open("d");
+    c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(1);").unwrap();
+    c.execute_batch("BEGIN; INSERT INTO t VALUES(2);").unwrap();
+    // Every put lands but reports failure, and nothing can be read back:
+    // the writer cannot tell whether its commit happened.
+    store.set_faults(Faults { put_ambiguous: 1.0, get_error: 1.0, ..Default::default() });
+    let r = c.execute_batch("COMMIT");
+    let code = match r {
+        Err(rusqlite::Error::SqliteFailure(e, _)) => e.extended_code,
+        other => panic!("expected an error, got {other:?}"),
+    };
+    assert_eq!(code, cloudsqlite::IOERR_IN_DOUBT);
+    let _ = c.execute_batch("ROLLBACK");
+    store.set_faults(Faults::default());
+    // It did land: the same connection and a new machine both see it.
+    let n: i64 = c.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 2);
+    let other = Machine::new(store, |_| {});
+    let n: i64 = other.open("d").query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 2);
+    // And writing continues normally on top of it.
+    c.execute_batch("INSERT INTO t VALUES(3)").unwrap();
+    let n: i64 = other.open("d").query_row("SELECT sum(x) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 6);
+}

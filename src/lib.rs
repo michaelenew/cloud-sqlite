@@ -14,6 +14,8 @@ pub mod format;
 pub mod lock;
 pub mod scratch;
 pub mod store;
+#[cfg(feature = "s3")]
+pub mod s3;
 pub mod vfs;
 
 pub use cloudvfs::{CloudVfs, IOERR_CONFLICT, IOERR_IN_DOUBT, IOERR_STORE};

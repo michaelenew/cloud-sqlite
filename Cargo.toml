@@ -13,6 +13,13 @@ lru = "0.16"
 thiserror = "2"
 log = "0.4"
 im = "15"
+object_store = { version = "0.14", features = ["aws", "gcp", "azure"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+futures = { version = "0.3", optional = true }
+
+[features]
+default = []
+s3 = ["dep:object_store", "dep:tokio", "dep:futures"]
 
 [dev-dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }
