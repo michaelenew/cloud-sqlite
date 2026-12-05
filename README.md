@@ -131,6 +131,9 @@ All figures are from the tests in this repository, run on one machine.
 | Merging turns many small objects into few large ones | `tests/merge.rs`: 162 objects holding a table became 1; a cold full scan went from 229 requests to 16. Two planted merge bugs were caught |
 | WAL mode: readers never see a mix of versions | `tests/wal.rs`: readers racing commits and SQLite's own checkpoints (with a pause hook that widens the race window), local and remote writers alternating, big transactions that spill log frames, conflicts, garbage collection with WAL readers. Four planted protocol bugs were each caught |
 
+Comparison with stock SQLite and DuckDB, on local disk and on an S3 bucket:
+[BENCHMARKS.md](BENCHMARKS.md).
+
 ## Limits and known gaps
 
 - **One writer at a time.** A second writer is detected and refused, not
