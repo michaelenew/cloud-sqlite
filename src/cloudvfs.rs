@@ -4,6 +4,7 @@
 use crate::engine::{Config, Database, Error, Overlay, Pinned, Snapshot};
 use crate::scratch::{ScratchConfig, ScratchFile, ScratchStats, Spill};
 use crate::vfs::{self, FileImpl, LOCK_NONE, LOCK_RESERVED, LOCK_SHARED, SQLITE_IOERR, SQLITE_OK, VfsImpl};
+use crate::wal::{ShmConn, Wal, WalFile};
 use libsqlite3_sys as ffi;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -24,12 +25,14 @@ pub struct CloudVfs {
     pub cfg: Arc<Config>,
     dbs: Mutex<HashMap<String, Arc<Database>>>,
     named: Mutex<HashMap<String, Arc<ScratchFile>>>,
+    /// WAL state per database name (`-wal` content and shared memory).
+    wals: Mutex<HashMap<String, Arc<Wal>>>,
     pub scratch_stats: Arc<ScratchStats>,
 }
 
 impl CloudVfs {
     pub fn new(cfg: Config) -> Arc<CloudVfs> {
-        Arc::new(CloudVfs { cfg: Arc::new(cfg), dbs: Default::default(), named: Default::default(), scratch_stats: Default::default() })
+        Arc::new(CloudVfs { cfg: Arc::new(cfg), dbs: Default::default(), named: Default::default(), wals: Default::default(), scratch_stats: Default::default() })
     }
 
     /// The engine object for an open (or previously opened) database.
@@ -40,6 +43,7 @@ impl CloudVfs {
     /// Forget all in-process state for `name`, as if this process restarted.
     /// Only safe when no connection has the database open.
     pub fn forget(&self, name: &str) {
+        self.wals.lock().remove(name);
         if let Some(d) = self.dbs.lock().remove(name) {
             d.close();
         }
@@ -68,7 +72,48 @@ impl CloudVfs {
     }
 }
 
-fn err_code(e: &Error) -> c_int {
+impl CloudVfs {
+    fn wal_for(&self, name: &str) -> Option<Arc<Wal>> {
+        self.wals.lock().get(name.strip_suffix("-wal")?).cloned()
+    }
+}
+
+/// Put a changed page into a write transaction, uploading early when the
+/// memory budget is exceeded.
+pub(crate) fn put_page(db: &Database, o: &mut Overlay, pgno: u32, data: Box<[u8]>) -> c_int {
+    o.touched = true;
+    if let Some(old) = o.mem.insert(pgno, data) {
+        o.mem_bytes -= old.len();
+    }
+    o.staged.remove(pgno);
+    o.mem_bytes += o.page_size as usize;
+    o.size_pages = o.size_pages.max(pgno);
+    if o.mem_bytes > db.cfg.write_buffer_bytes
+        && let Err(e) = db.stage(o)
+    {
+        log::warn!("early upload failed: {e}");
+        return IOERR_STORE;
+    }
+    SQLITE_OK
+}
+
+/// Set a write transaction's size in pages.
+pub(crate) fn resize(o: &mut Overlay, n: u32) {
+    if n != o.size_pages {
+        o.touched = true;
+    }
+    o.size_pages = n;
+    o.min_size = o.min_size.min(n);
+    let drop: Vec<u32> = o.mem.keys().copied().filter(|p| *p > n).collect();
+    for p in drop {
+        if let Some(b) = o.mem.remove(&p) {
+            o.mem_bytes -= b.len();
+        }
+    }
+    o.staged.truncate_above(n);
+}
+
+pub(crate) fn err_code(e: &Error) -> c_int {
     match e {
         Error::Conflict(_) => IOERR_CONFLICT,
         Error::InDoubt(_) => IOERR_IN_DOUBT,
@@ -94,14 +139,27 @@ impl VfsImpl for CloudVfs {
                     }
                 }
             };
+            let wal = {
+                let mut wals = self.wals.lock();
+                match wals.get(name) {
+                    Some(w) if Arc::ptr_eq(&w.db, &db) => w.clone(),
+                    _ => {
+                        let w = Wal::new(db.clone(), ScratchFile::new(self.scratch_cfg(), self.scratch_stats.clone()));
+                        wals.insert(name.to_string(), w.clone());
+                        w
+                    }
+                }
+            };
             let mut out = flags;
             if self.cfg.read_only {
                 out = (out & !(ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE)) | ffi::SQLITE_OPEN_READONLY;
             }
-            return Ok((Box::new(MainFile { db, level: LOCK_NONE, pin: None, overlay: None, txn: None }), out));
+            return Ok((Box::new(MainFile { db, level: LOCK_NONE, pin: None, overlay: None, txn: None, wal, shm: None }), out));
         }
         if flags & ffi::SQLITE_OPEN_WAL != 0 {
-            return Err(vfs::SQLITE_CANTOPEN);
+            let w = name.and_then(|n| self.wal_for(n)).ok_or(vfs::SQLITE_CANTOPEN)?;
+            w.exists.store(true, Relaxed);
+            return Ok((Box::new(WalFile(w)), flags));
         }
         let f = match name {
             Some(n) => {
@@ -114,6 +172,11 @@ impl VfsImpl for CloudVfs {
     }
 
     fn delete(&self, name: &str) -> c_int {
+        if let Some(w) = self.wal_for(name) {
+            w.exists.store(false, Relaxed);
+            w.file.truncate(0);
+            return SQLITE_OK;
+        }
         self.named.lock().remove(name);
         SQLITE_OK
     }
@@ -121,6 +184,9 @@ impl VfsImpl for CloudVfs {
     fn access(&self, name: &str, _flags: c_int) -> Result<bool, c_int> {
         if self.dbs.lock().contains_key(name) {
             return Ok(true);
+        }
+        if let Some(w) = self.wal_for(name) {
+            return Ok(w.exists.load(Relaxed));
         }
         Ok(self.named.lock().get(name).is_some_and(|f| f.size() > 0))
     }
@@ -156,11 +222,19 @@ struct MainFile {
     overlay: Option<Overlay>,
     /// Registers the write transaction with the readers tracker.
     txn: Option<crate::tracker::TxnGuard>,
+    wal: Arc<Wal>,
+    /// Set while in WAL mode (shared memory mapped). Reads then come from
+    /// the version pinned at the WAL read lock; writes go through the log.
+    shm: Option<ShmConn>,
 }
 
 impl MainFile {
     fn snap(&self) -> Arc<Snapshot> {
-        self.pin.as_ref().map(|p| p.snap.clone()).unwrap_or_else(|| self.db.latest())
+        match &self.pin {
+            Some(p) => p.snap.clone(),
+            None if self.shm.is_some() => self.wal.current(),
+            None => self.db.latest(),
+        }
     }
 
     fn page_size(&self) -> u32 {
@@ -267,6 +341,10 @@ impl FileImpl for MainFile {
         if self.db.cfg.read_only {
             return vfs::SQLITE_READONLY;
         }
+        if self.shm.is_some() {
+            // A checkpoint copying log frames: the bucket has them already.
+            return SQLITE_OK;
+        }
         let mut ps = self.page_size();
         if ps == 0 {
             // New database: learn the page size from the header being written.
@@ -298,45 +376,18 @@ impl FileImpl for MainFile {
             p[po..po + buf.len()].copy_from_slice(buf);
             p.into_boxed_slice()
         };
-        let o = self.overlay();
-        o.touched = true;
-        o.page_size = ps;
-        if let Some(old) = o.mem.insert(pgno, data) {
-            o.mem_bytes -= old.len();
-        }
-        o.staged.remove(pgno);
-        o.mem_bytes += ps as usize;
-        o.size_pages = o.size_pages.max(pgno);
-        if o.mem_bytes > self.db.cfg.write_buffer_bytes {
-            let db = self.db.clone();
-            let o = self.overlay.as_mut().unwrap();
-            if let Err(e) = db.stage(o) {
-                log::warn!("early upload failed: {e}");
-                return IOERR_STORE;
-            }
-        }
-        SQLITE_OK
+        self.overlay().page_size = ps;
+        let db = self.db.clone();
+        put_page(&db, self.overlay.as_mut().unwrap(), pgno, data)
     }
 
     fn truncate(&mut self, size: u64) -> c_int {
         let ps = self.page_size() as u64;
-        if ps == 0 {
+        if ps == 0 || self.shm.is_some() {
             return SQLITE_OK;
         }
         let n = size.div_ceil(ps) as u32;
-        let o = self.overlay();
-        if n != o.size_pages {
-            o.touched = true;
-        }
-        o.size_pages = n;
-        o.min_size = o.min_size.min(n);
-        let drop: Vec<u32> = o.mem.keys().copied().filter(|p| *p > n).collect();
-        for p in drop {
-            if let Some(b) = o.mem.remove(&p) {
-                o.mem_bytes -= b.len();
-            }
-        }
-        o.staged.truncate_above(n);
+        resize(self.overlay(), n);
         SQLITE_OK
     }
 
@@ -349,7 +400,7 @@ impl FileImpl for MainFile {
             return vfs::SQLITE_READONLY;
         }
         let (rc, got) = self.db.locks.lock(self.level, want);
-        if rc == SQLITE_OK && self.level == LOCK_NONE && got >= LOCK_SHARED {
+        if rc == SQLITE_OK && self.level == LOCK_NONE && got >= LOCK_SHARED && self.shm.is_none() {
             match self.db.snapshot_for_read() {
                 Ok(s) => self.pin = Some(self.db.pin(s)),
                 Err(e) => {
@@ -369,7 +420,7 @@ impl FileImpl for MainFile {
             self.overlay = None;
             self.txn = None;
         }
-        if want == LOCK_NONE {
+        if want == LOCK_NONE && self.shm.is_none() {
             self.pin = None;
         }
         self.level = self.db.locks.unlock(self.level, want);
@@ -391,9 +442,13 @@ impl FileImpl for MainFile {
         let name = name.to_ascii_lowercase();
         match name.as_str() {
             "journal_mode" => match value.map(|v| v.to_ascii_lowercase()) {
-                Some(v) if v == "wal" || v == "off" => {
-                    Some(Err(format!("cloudsqlite: journal_mode={v} is not supported (use DELETE, TRUNCATE, PERSIST or MEMORY)")))
+                Some(v) if v == "off" => {
+                    Some(Err("cloudsqlite: journal_mode=OFF is not supported (use WAL, DELETE, TRUNCATE, PERSIST or MEMORY)".into()))
                 }
+                _ => None,
+            },
+            "locking_mode" => match value.map(|v| v.to_ascii_lowercase()) {
+                Some(v) if v == "exclusive" => Some(Err("cloudsqlite: locking_mode=EXCLUSIVE is not supported".into())),
                 _ => None,
             },
             "cloudsqlite_version" => Some(Ok(Some(self.snap().version.to_string()))),
@@ -453,6 +508,35 @@ impl FileImpl for MainFile {
             0 => 8192,
             ps => ps.clamp(512, 65536) as c_int,
         }
+    }
+
+    fn shm_map(&mut self, region: usize, size: usize, extend: bool) -> Result<*mut u8, c_int> {
+        if self.shm.is_none() {
+            // Entering WAL mode: from now on the WAL read lock pins versions.
+            self.shm = Some(self.wal.connect());
+            self.pin = None;
+            self.overlay = None;
+            self.txn = None;
+        }
+        self.wal.map(region, size, extend)
+    }
+
+    fn shm_lock(&mut self, offset: usize, n: usize, flags: c_int) -> c_int {
+        match self.shm.as_mut() {
+            Some(c) => self.wal.lock(c, offset, n, flags, &mut self.pin),
+            None => SQLITE_IOERR,
+        }
+    }
+
+    fn shm_unmap(&mut self, delete: bool) -> c_int {
+        if let Some(mut c) = self.shm.take() {
+            self.wal.unmap(&mut c, delete, &mut self.pin);
+            // Leaving WAL mode (or closing): back to lock-based pinning.
+            if self.level >= LOCK_SHARED {
+                self.pin = Some(self.db.pin(self.db.latest()));
+            }
+        }
+        SQLITE_OK
     }
 
     fn device_characteristics(&self) -> c_int {

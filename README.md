@@ -12,7 +12,7 @@ the same; only where the bytes live changes.
 Status: working prototype. Every claim below is backed by a test in `tests/`.
 See [PLAN.md](PLAN.md) for the design reasoning.
 
-## How it works, in five points
+## How it works, in six points
 
 1. **The bucket is the only source of truth.** Pages are never overwritten.
    Each commit uploads its changed pages, then creates one small numbered log
@@ -33,8 +33,14 @@ See [PLAN.md](PLAN.md) for the design reasoning.
    prefetched in parallel. Temporary files (sorts, big joins) spill to local
    disk or to the bucket instead of growing in memory.
 5. **The writer keeps the bucket tidy.** Every so often it writes a
-   checkpoint (a compact page map) and deletes objects that no version newer
-   than the retention window (one hour by default) can reach.
+   checkpoint (a compact page map), merges small objects into large sorted
+   ones, and deletes what nobody can reach. It knows what is in use because
+   every machine keeps a small record in the bucket ("readers tracker")
+   saying which versions its open transactions read. There is no separate
+   cleanup service to run.
+6. **WAL mode works** (`PRAGMA journal_mode=WAL`), giving SQLite's usual
+   benefit inside one machine: readers and the writer do not wait for each
+   other. Every commit still reaches the bucket before SQLite reports it.
 
 ## Quick start
 
@@ -62,7 +68,9 @@ A runnable version using a local directory as the bucket:
 
 Useful settings on `Config` (all have defaults): `mem_cache_bytes`,
 `disk_cache`, `write_buffer_bytes`, `scratch_mem_bytes`, `scratch_dir`,
-`read_only`, `refresh_interval`, `gc_retention`, `checkpoint_log_entries`.
+`read_only`, `refresh_interval`, `gc_retention` (extra history to keep,
+zero by default), `gc_grace`, `reader_lease`, `tracker_interval`,
+`checkpoint_log_entries`, `merge_below_bytes`.
 
 Extra pragmas:
 
@@ -71,7 +79,7 @@ Extra pragmas:
 | `PRAGMA cloudsqlite_version` | Version this connection reads |
 | `PRAGMA cloudsqlite_refresh` | Look for newer versions now |
 | `PRAGMA cloudsqlite_checkpoint` | Write a checkpoint now |
-| `PRAGMA cloudsqlite_gc` / `= seconds` | Garbage-collect now, with the default or given retention |
+| `PRAGMA cloudsqlite_gc` / `= seconds` | Garbage-collect (and merge) now, with the default or given extra retention |
 | `PRAGMA cloudsqlite_stats` | Request, cache and commit counters |
 
 Errors specific to the bucket arrive as SQLite I/O errors with these
@@ -86,20 +94,31 @@ All figures are from the tests in this repository, run on one machine.
 
 | Claim | Evidence |
 |---|---|
-| Same results as stock SQLite | `tests/fuzz.rs`: random transactions run on both and compared after every few, including on freshly started machines. Across 240 seeds: about 7,400 commits, 1,100 simulated crashes, 2,400 transactions aborted by injected bucket failures, 139 commits whose outcome was unknown, 935 garbage collections deleting 90,000 objects. No difference found. |
+| Same results as stock SQLite | `tests/fuzz.rs`: random transactions run on both and compared after every few, including on freshly started machines, with simulated crashes, injected bucket failures, commits whose outcome is unknown, garbage collection with zero retention, and read transactions held open on other machines. Half the seeds run in WAL mode, some with the held reader on the writer's own machine. The last batch of 180 seeds: about 5,800 commits, 900 crashes, 1,700 transactions aborted by injected failures, 196 commits of unknown outcome, 950 garbage collections, 600 held read transactions verified. No difference found. |
 | Exactly one of two racing writers wins | `tests/multi.rs` (in-memory bucket) and `tests/s3.rs` (S3 protocol, against the moto S3 emulator) |
 | Readers never see a half-applied transaction | `tests/multi.rs`: concurrent readers check a bank total that every transaction preserves |
 | Memory stays bounded on databases far larger than it | `tests/limits.rs` with `LIMITS_ROWS=1000000`: a 1,968 MiB database with 10 MiB of cache and buffers. Worst phase grew the process by 38.5 MiB (bulk load of all 2 GB in one transaction); full scan 14 MiB, full sort 9 MiB, lookups 3 MiB |
 | Cold lookups cost at most two round trips after warm-up | `tests/perf.rs` with 20 ms per request: 27 ms per cold lookup on a 4-level index (worst case 2 requests), against 40 ms and up to 5 requests without warm-up |
 | Scans stream quickly | `tests/perf.rs`: a cold full scan of a 139 MiB table at 144 MiB/s with 20 ms per request (6 MiB/s before parallel prefetch) |
-| Garbage collection never deletes what a retained version needs | `tests/gc.rs`, plus garbage collection with zero retention inside the fuzz test. Two deliberately broken versions of the collector were each caught |
+| Garbage collection never deletes what a reader still uses | `tests/gc.rs` (pinned, heartbeating, expired and starting-up readers), plus collection with zero retention inside the fuzz test. Deliberately broken collectors were each caught |
+| Merging turns many small objects into few large ones | `tests/merge.rs`: 162 objects holding a table became 1; a cold full scan went from 229 requests to 16. Two planted merge bugs were caught |
+| WAL mode: readers never see a mix of versions | `tests/wal.rs`: readers racing commits and SQLite's own checkpoints (with a pause hook that widens the race window), local and remote writers alternating, big transactions that spill log frames, conflicts, garbage collection with WAL readers. Four planted protocol bugs were each caught |
 
 ## Limits and known gaps
 
 - **One writer at a time.** A second writer is detected and refused, not
   merged. Writers on the same machine queue on SQLite's normal locks.
-- **No WAL mode.** `journal_mode=WAL` and `journal_mode=OFF` are refused.
-  Readers already get snapshots without WAL.
+- **WAL mode helps within one machine only.** Across machines, readers get
+  snapshots in every mode. `journal_mode=OFF` and `locking_mode=EXCLUSIVE`
+  are refused.
+- **In WAL mode a big transaction is stored twice while it runs**: SQLite
+  writes its pages to the `-wal` file (local scratch, which overflows to
+  `scratch_dir` or the bucket's `tmp/` area), and at `COMMIT` they are read
+  back and uploaded. Rollback mode uploads large transactions as they run
+  instead, so it commits big transactions faster.
+- **A failure inside SQLite after a WAL commit was uploaded** is reported as
+  `IOERR_IN_DOUBT` (it landed), and the machine picks up the landed version
+  on its next read.
 - **Page size is fixed at creation** (8 KB by default for new databases).
 - **Checkpoints run inside the commit that triggers them**, adding latency to
   one commit in every 64 or so.
@@ -111,24 +130,22 @@ All figures are from the tests in this repository, run on one machine.
   rewriting all 2 GB with 4 MB of cache took about two minutes against a
   local-disk bucket, because SQLite keeps re-reading index pages that no
   longer fit in its cache.
-- **A read transaction longer than the garbage-collection retention** (one
-  hour by default) can fail with an I/O error once its pages are deleted.
-- **Bucket space grows until garbage collection runs**: with the default
-  one-hour retention, a heavy write session keeps every superseded page for
-  an hour.
+- **A machine that stops refreshing its readers-tracker record** for 5
+  minutes (`reader_lease`) loses protection: its open read transactions may
+  then fail with an I/O error (never return wrong data).
 - **Attaching several cloud databases** and committing to them in one
   transaction is not atomic across them.
 - SQLite's own test suite has not been run against this VFS; the
   differential fuzz test stands in for it.
-- Not yet built: merging small log objects into large sorted ones
-  (compaction), parallel query execution across machines.
+- Not yet built: table-aware layout of merged objects, parallel query
+  execution across machines.
 
 ## Running the tests
 
 ```sh
 cargo test --release                                  # everything below, small sizes
-FUZZ_SEEDS=100 FUZZ_BLOCKS=60 cargo test --release --test fuzz -- --nocapture
-LIMITS_ROWS=1000000 cargo test --release --test limits -- --nocapture
+FUZZ_SEEDS=100 FUZZ_BLOCKS=60 cargo test --release --test fuzz -- --nocapture   # FUZZ_WAL=0/1 forces the mode
+LIMITS_ROWS=1000000 cargo test --release --test limits -- --nocapture   # LIMITS_WAL=1 for WAL mode
 PERF_ROWS=200000 PERF_LATENCY_MS=20 cargo test --release --test perf -- --nocapture
 cargo run --release --example spike                   # the original feasibility probe
 

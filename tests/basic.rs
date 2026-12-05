@@ -34,12 +34,28 @@ fn create_write_reopen_on_another_machine() {
 }
 
 #[test]
-fn unsupported_journal_modes_are_refused() {
+fn unsupported_journal_and_locking_modes_are_refused() {
     let m = Machine::new(mem(), |_| {});
     let c = m.open("j");
-    assert!(c.execute_batch("PRAGMA journal_mode=WAL").is_err());
     assert!(c.execute_batch("PRAGMA journal_mode=OFF").is_err());
+    assert!(c.execute_batch("PRAGMA locking_mode=EXCLUSIVE").is_err());
     c.execute_batch("PRAGMA journal_mode=TRUNCATE; CREATE TABLE x(a); INSERT INTO x VALUES(1);").unwrap();
+}
+
+#[test]
+fn read_only_machine_reads_a_wal_database() {
+    let store = mem();
+    let w = Machine::new(store.clone(), |_| {});
+    let wc = w.open("rw");
+    wc.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(a); INSERT INTO t VALUES(1);").unwrap();
+    let r = Machine::new(store, |c| c.read_only = true);
+    let c = r.open("rw");
+    let n: i64 = c.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+    assert!(c.execute("INSERT INTO t VALUES(2)", []).is_err());
+    wc.execute("INSERT INTO t VALUES(2)", []).unwrap();
+    let n: i64 = c.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 2);
 }
 
 #[test]

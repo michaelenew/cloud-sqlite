@@ -61,6 +61,10 @@ fn database_far_larger_than_memory() {
     let w = Machine::new(counted.clone(), budget);
     let c = w.open("big");
     c.execute_batch(pragmas).unwrap();
+    if std::env::var("LIMITS_WAL").is_ok_and(|v| v == "1") {
+        let m: String = c.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).unwrap();
+        eprintln!("journal mode: {m}");
+    }
     c.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b BLOB)").unwrap();
 
     let (_, m1) = phase(&format!("1. insert {rows} rows x 2 KB, one transaction"), || {

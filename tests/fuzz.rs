@@ -139,7 +139,11 @@ struct Run {
     ours: Connection,
     reference: Connection,
     small_cache: bool,
-    stats: [u64; 9],
+    wal: bool,
+    /// Replaced machines, kept alive while a reader opened on one may still
+    /// be holding a transaction.
+    old: Vec<Machine>,
+    stats: [u64; 10],
 }
 
 impl Run {
@@ -158,9 +162,16 @@ impl Run {
         let reference = Connection::open_in_memory().unwrap();
         let ps = [1024, 4096, 8192, 65536][r.random_range(0..4)];
         let small_cache = r.random_bool(0.5);
-        let mut run = Run { seed, r, store, tweak, faults, machine, ours, reference, small_cache, stats: [0; 9] };
+        // WAL mode on even seeds (FUZZ_WAL=0/1 forces it off/on).
+        let wal = match std::env::var("FUZZ_WAL").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => seed % 2 == 0,
+        };
+        let mut run = Run { seed, r, store, tweak, faults, machine, ours, reference, small_cache, wal, old: vec![], stats: [0; 10] };
+        let jm = if wal { "PRAGMA journal_mode=WAL;" } else { "" };
         let schema = format!(
-            "PRAGMA page_size={ps}; CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER, s TEXT, b BLOB); CREATE INDEX a_k ON a(k); \
+            "PRAGMA page_size={ps}; {jm} CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER, s TEXT, b BLOB); CREATE INDEX a_k ON a(k); \
              CREATE TABLE w(x TEXT PRIMARY KEY, y) WITHOUT ROWID;"
         );
         run.ours.execute_batch(&schema).unwrap();
@@ -176,6 +187,9 @@ impl Run {
     }
 
     fn faults_on(&self) {
+        if std::env::var("FUZZ_NOFAULTS").is_ok() {
+            return;
+        }
         self.store.set_faults(self.faults.clone());
     }
     fn faults_off(&self) {
@@ -186,7 +200,8 @@ impl Run {
     fn restart(&mut self) {
         self.faults_off();
         let t = self.tweak;
-        self.machine = Machine::new(self.store.clone(), |c| t.apply(c));
+        let m = std::mem::replace(&mut self.machine, Machine::new(self.store.clone(), |c| t.apply(c)));
+        self.old.push(m);
         self.ours = self.machine.open("f");
         self.setup_conn();
     }
@@ -302,22 +317,40 @@ fn differential_fuzz() {
     let seeds = env("FUZZ_SEEDS", 24);
     let blocks = env("FUZZ_BLOCKS", 40);
     let seed0 = env("FUZZ_SEED0", 1);
-    let mut total = [0u64; 9];
+    let mut total = [0u64; 10];
     for seed in seed0..seed0 + seeds {
         let mut run = Run::new(seed);
         // Sometimes a second machine holds a read transaction open across
         // several blocks (and garbage collections): it must keep seeing
         // exactly its snapshot.
-        let mut held: Option<(Machine, Connection, Vec<String>, u64)> = None;
+        // In WAL mode the reader is sometimes on the writer's own machine
+        // (`None`): it must then keep its snapshot while the writer commits.
+        let mut held: Option<(Option<Machine>, Connection, Vec<String>, u64)> = None;
         for i in 0..blocks {
             if held.is_none() && run.r.random_bool(0.1) {
                 run.faults_off();
                 let t = run.tweak;
-                let m = Machine::new(run.store.clone(), |c| t.apply(c));
-                let c = m.open("f");
+                let (m, c) = if run.wal && run.r.random_bool(0.5) {
+                    (None, run.machine.open("f"))
+                } else {
+                    let m = Machine::new(run.store.clone(), |c| t.apply(c));
+                    let c = m.open("f");
+                    (Some(m), c)
+                };
+                if run.small_cache {
+                    c.execute_batch("PRAGMA cache_size=10").unwrap();
+                }
                 c.execute_batch("BEGIN").unwrap();
                 let snap = dump(&c).unwrap();
-                assert!(snap == dump(&run.reference).unwrap(), "seed {seed}: second machine sees a different state");
+                let want = dump(&run.reference).unwrap();
+                if snap != want {
+                    let v1: String = run.ours.query_row("PRAGMA cloudsqlite_version", [], |r| r.get(0)).unwrap();
+                    let v2: String = c.query_row("PRAGMA cloudsqlite_version", [], |r| r.get(0)).unwrap();
+                    let logs: Vec<String> = run.store.keys().into_iter().filter(|k| k.contains("/log/")).collect();
+                    let ours_rows = dump(&run.ours).unwrap().len();
+                    eprintln!("mismatch: ours version {v1} rows {ours_rows}, reader version {v2}, last logs {:?}", &logs[logs.len().saturating_sub(3)..]);
+                }
+                assert!(snap == want, "seed {seed} block {i}: second reader (same machine: {}) sees a different state: {} vs {} rows, first diff {:?}", m.is_none(), snap.len(), want.len(), snap.iter().zip(&want).find(|(x, y)| x != y));
                 held = Some((m, c, snap, i + run.r.random_range(2..12)));
             }
             if let Some((_, c, snap, until)) = &held
@@ -327,7 +360,11 @@ fn differential_fuzz() {
                 assert!(dump(c).unwrap() == *snap, "seed {seed}: held read transaction changed or lost data");
                 c.execute_batch("COMMIT").unwrap();
                 run.stats[8] += 1;
+                if held.as_ref().unwrap().0.is_none() {
+                    run.stats[9] += 1;
+                }
                 held = None;
+                run.old.clear();
             }
             run.block();
             if run.r.random_bool(0.12) {
@@ -358,7 +395,7 @@ fn differential_fuzz() {
             }
         }
         run.check("end");
-        for i in 0..9 {
+        for i in 0..10 {
             total[i] += run.stats[i];
         }
         eprintln!(
@@ -368,7 +405,7 @@ fn differential_fuzz() {
         );
     }
     eprintln!(
-        "totals: aborted-by-injected-fault={} crashes={} commits={} in-doubt={} (of which landed={}) failed-commits={} gc-runs={} objects-collected={} held-reads-verified={}",
-        total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7], total[8]
+        "totals: aborted-by-injected-fault={} crashes={} commits={} in-doubt={} (of which landed={}) failed-commits={} gc-runs={} objects-collected={} held-reads-verified={} (same-machine WAL reads={})",
+        total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7], total[8], total[9]
     );
 }

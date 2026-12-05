@@ -1,6 +1,7 @@
 # cloud-sqlite: plan
 
-Status: phases 0 to 3 are built and tested (see "Build status" below and
+Status: phases 0 to 3 are built and tested, plus WAL mode and writer-side
+merging (see "Build status" below and
 README.md). This document is the design reasoning; it is kept as written,
 with deviations noted in the build status.
 
@@ -278,7 +279,7 @@ page differences, database branching.
 |---|---|
 | 0. Spike | Done (`examples/spike.rs`). Commit point is SQLite's `COMMIT_PHASETWO` file control. SQLite's own test suite was not run; a differential fuzz test against stock SQLite stands in for it. |
 | 1. Simple, like SQLite | Done. Exit tests pass: a 2 GB database with 10 MiB of budgets (see README for figures), crash injection loses no acknowledged commit, a second writer is always rejected. |
-| 2. Speed | Mostly done: upper tree levels fetched in parallel on open (cold lookup in at most two round trips, measured), neighbour read-ahead kept compressed until used, parallel scan prefetch, early upload of large writes, temporary files overflowing to the bucket, garbage collection. Not done: the merge (compaction) job with table-aware layout, and comparison numbers against other projects. |
+| 2. Speed | Mostly done: upper tree levels fetched in parallel on open (cold lookup in at most two round trips, measured), neighbour read-ahead kept compressed until used, parallel scan prefetch, early upload of large writes, temporary files overflowing to the bucket, garbage collection, merging of small log objects (done by the writer, see below). Not done: table-aware layout, and comparison numbers against other projects. |
 | 3. Hardening | Done in-process: the fuzz test injects crashes, failed and ambiguous requests and garbage collection, and compares every result with stock SQLite. Tested against an S3 emulator, not yet against real S3. |
 | 4. Parallel reads | Not started. |
 
@@ -289,8 +290,27 @@ Deviations from the text above:
 - Log entries hold their pages inline (one object per commit) unless the
   transaction outgrew the write buffer, in which case pages were uploaded
   early as segment objects.
-- The fixed retention window (default one hour) is what garbage collection
-  uses; the readers log is still future work.
+- There is no separate compaction job. The writer does all cleanup, guided
+  by a **readers tracker**: each machine keeps one small object,
+  `readers/{machine id}`, saying which versions and checkpoints its open
+  transactions use and how old its oldest write transaction is, refreshed
+  every 15 seconds. Garbage collection keeps exactly what live records name
+  (plus a 15-minute grace period for objects not yet referenced, and a
+  "starting up" record pauses it), so the retention window defaults to zero.
+  A machine whose record goes 5 minutes without a refresh stops protecting
+  anything; its old transactions then fail with an I/O error rather than
+  return wrong data.
+- **Merging** happens inside garbage collection: when the newest checkpoint
+  points at many small or mostly-dead objects, their live pages are copied,
+  checksum-verified and sorted by page number, into large segment objects,
+  and a checkpoint at the same version replaces the old one. 162 small
+  objects became 1 in the test, and a cold scan needed 16 requests instead
+  of 229.
+- **WAL mode** is supported (`src/wal.rs`). Commits still go to the bucket
+  before SQLite reports them; the `-wal` file and shared memory only
+  coordinate connections inside one process, so local readers never block
+  the local writer. The design and its two invariants are written at the top
+  of `src/wal.rs`.
 
 ## Open questions for the owner
 

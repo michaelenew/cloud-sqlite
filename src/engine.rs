@@ -79,6 +79,10 @@ pub struct Config {
     /// before deciding nothing changed (the log entries right after its
     /// version may have been garbage collected).
     pub idle_recheck: Duration,
+    /// Testing only: pause after granting a WAL read slot that uses the
+    /// log, widening a race window so tests can reach it.
+    #[doc(hidden)]
+    pub wal_test_pause: Duration,
 }
 
 impl Config {
@@ -110,6 +114,7 @@ impl Config {
             merge_min_objects: 8,
             gc_every_checkpoints: 16,
             idle_recheck: Duration::from_secs(30),
+            wal_test_pause: Duration::ZERO,
         }
     }
 }

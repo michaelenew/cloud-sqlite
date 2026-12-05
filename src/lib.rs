@@ -20,6 +20,7 @@ pub mod tracker;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod vfs;
+pub mod wal;
 
 pub use cloudvfs::{CloudVfs, IOERR_CONFLICT, IOERR_IN_DOUBT, IOERR_STORE};
 pub use engine::Config;

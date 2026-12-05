@@ -59,6 +59,20 @@ pub trait FileImpl: Send {
     fn device_characteristics(&self) -> c_int {
         0
     }
+    /// Shared memory for WAL mode: a pointer to region `region` (of `size`
+    /// bytes), or null if it does not exist and `extend` is false. The
+    /// memory must stay at that address until `shm_unmap`.
+    fn shm_map(&mut self, _region: usize, _size: usize, _extend: bool) -> Result<*mut u8, c_int> {
+        Err(SQLITE_IOERR)
+    }
+    /// Lock or unlock `n` of the eight shared-memory lock slots from
+    /// `offset`; `flags` are `SQLITE_SHM_*`.
+    fn shm_lock(&mut self, _offset: usize, _n: usize, _flags: c_int) -> c_int {
+        SQLITE_IOERR
+    }
+    fn shm_unmap(&mut self, _delete: bool) -> c_int {
+        SQLITE_OK
+    }
 }
 
 /// The file system as a whole.
@@ -81,7 +95,7 @@ struct AppData {
 }
 
 static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
-    iVersion: 1,
+    iVersion: 2,
     xClose: Some(x_close),
     xRead: Some(x_read),
     xWrite: Some(x_write),
@@ -94,10 +108,10 @@ static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xFileControl: Some(x_file_control),
     xSectorSize: Some(x_sector_size),
     xDeviceCharacteristics: Some(x_device_characteristics),
-    xShmMap: None,
-    xShmLock: None,
-    xShmBarrier: None,
-    xShmUnmap: None,
+    xShmMap: Some(x_shm_map),
+    xShmLock: Some(x_shm_lock),
+    xShmBarrier: Some(x_shm_barrier),
+    xShmUnmap: Some(x_shm_unmap),
     xFetch: None,
     xUnfetch: None,
 };
@@ -375,4 +389,32 @@ unsafe extern "C" fn x_sector_size(f: *mut ffi::sqlite3_file) -> c_int {
 
 unsafe extern "C" fn x_device_characteristics(f: *mut ffi::sqlite3_file) -> c_int {
     guard(|| unsafe { file(f).device_characteristics() })
+}
+
+unsafe extern "C" fn x_shm_map(f: *mut ffi::sqlite3_file, region: c_int, size: c_int, extend: c_int, out: *mut *mut c_void) -> c_int {
+    unsafe { *out = ptr::null_mut() };
+    guard(|| unsafe {
+        match file(f).shm_map(region as usize, size as usize, extend != 0) {
+            Ok(p) => {
+                *out = p as *mut c_void;
+                SQLITE_OK
+            }
+            Err(rc) => {
+                *out = ptr::null_mut();
+                rc
+            }
+        }
+    })
+}
+
+unsafe extern "C" fn x_shm_lock(f: *mut ffi::sqlite3_file, offset: c_int, n: c_int, flags: c_int) -> c_int {
+    guard(|| unsafe { file(f).shm_lock(offset as usize, n as usize, flags) })
+}
+
+unsafe extern "C" fn x_shm_barrier(_f: *mut ffi::sqlite3_file) {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+unsafe extern "C" fn x_shm_unmap(f: *mut ffi::sqlite3_file, delete: c_int) -> c_int {
+    guard(|| unsafe { file(f).shm_unmap(delete != 0) })
 }
