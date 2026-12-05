@@ -39,6 +39,11 @@ about 30% as noise.
   first reads from the bucket 1.3-2.3x faster** (where temporary storage
   is on local disk) and short key ranges about 12x, with no cost to
   writes. See "Read-ahead that follows the tables".
+- **As tables get wider, scans from the bucket slow down in step with
+  the width; DuckDB's barely do.** Summing one column of a 256-column
+  table took 1.43 s from the bucket against 219 ms for DuckDB on Parquet
+  (2x apart at 4 columns). Reading or inserting single rows goes the other
+  way. See "Wider tables".
 - **A column-store extension for SQLite (stanchion) did not help.** It runs
   on cloud-sqlite unchanged and gives correct answers, but it was slower
   than a plain table on almost every test, and 4-7x slower on a first read
@@ -332,6 +337,124 @@ after the writes (status, qty, price; created_at; customer_id, qty, price).
 Reading only the needed columns closes most of the gap to DuckDB on a first
 read (within 2x, and level on the filter, which becomes a range lookup).
 The rest is DuckDB's smaller files and its use of several cores.
+
+## Wider tables (December 2026)
+
+How each system copes as a table gets wider, with the work held fixed:
+`bench/src/bin/wide.rs`. 200,000 rows of a key plus 4, 16, 64 or 256
+columns, cycling through a wide-range integer, a two-decimal number, a
+20-value category and short text. The values come from a formula that
+looks random, the same in every engine; every system gave the same answers.
+The queries read the same one or two columns at every width, so anything
+that grows with the width is the cost of columns the query does not use.
+Same machine and emulator (20 ms per request) as above; cloud-sqlite with
+temporary files on local disk and its default 64 MB cache; single runs.
+
+**Sum of one column, first run**
+
+| Columns | Stock SQLite, local | DuckDB, local | cloud-sqlite, bucket | DuckDB on Parquet, bucket |
+|---|---|---|---|---|
+| 4 | 6.0 ms | 1.8 ms | 154 ms | 72 ms |
+| 16 | 9.5 ms | 2.3 ms | 265 ms | 77 ms |
+| 64 | 21 ms | 2.1 ms | 565 ms | 109 ms |
+| 256 | 65 ms | 2.5 ms | 1.43 s | 219 ms |
+
+**Sum of one column, repeated**
+
+| Columns | Stock SQLite, local | DuckDB, local | cloud-sqlite, bucket | DuckDB on Parquet, bucket |
+|---|---|---|---|---|
+| 4 | 5.5 ms | 1.4 ms | 5.4 ms | 46 ms |
+| 16 | 8.3 ms | 1.6 ms | 8.3 ms | 48 ms |
+| 64 | 19 ms | 1.4 ms | 401 ms | 49 ms |
+| 256 | 63 ms | 1.8 ms | 1.36 s | 53 ms |
+
+**GROUP BY one column, sum of another, first run**
+
+| Columns | Stock SQLite, local | DuckDB, local | cloud-sqlite, bucket | DuckDB on Parquet, bucket |
+|---|---|---|---|---|
+| 4 | 45 ms | 2.3 ms | 192 ms | 74 ms |
+| 16 | 49 ms | 3.0 ms | 274 ms | 80 ms |
+| 64 | 59 ms | 2.5 ms | 568 ms | 110 ms |
+| 256 | 102 ms | 3.1 ms | 1.45 s | 214 ms |
+
+**Whole row by key, nothing cached**
+
+| Columns | Stock SQLite, local | DuckDB, local | cloud-sqlite, bucket | DuckDB on Parquet, bucket |
+|---|---|---|---|---|
+| 4 | 10 µs | 1.6 ms | 70 ms | 73 ms |
+| 16 | 14 µs | 2.6 ms | 101 ms | 93 ms |
+| 64 | 33 µs | 11 ms | 75 ms | 334 ms |
+| 256 | 108 µs | 44 ms | 102 ms | 3.11 s |
+
+**Whole row by key, cached**
+
+| Columns | Stock SQLite, local | DuckDB, local | cloud-sqlite, bucket | DuckDB on Parquet, bucket |
+|---|---|---|---|---|
+| 4 | 1 µs | 584 µs | 4 µs | 25 ms |
+| 16 | 2 µs | 798 µs | 5 µs | 30 ms |
+| 64 | 4 µs | 1.5 ms | 7 µs | 44 ms |
+| 256 | 9 µs | 4.9 ms | 16 µs | 117 ms |
+
+**Insert one row and commit**
+
+| Columns | Stock SQLite, local | DuckDB, local | cloud-sqlite, bucket | DuckDB on Parquet, bucket |
+|---|---|---|---|---|
+| 4 | 151 µs | 712 µs | 24 ms | n/a |
+| 16 | 149 µs | 1.5 ms | 25 ms | n/a |
+| 64 | 162 µs | 2.9 ms | 25 ms | n/a |
+| 256 | 200 µs | 15 ms | 25 ms | n/a |
+
+**Stored size**
+
+| Columns | Stock SQLite, local | DuckDB, local | cloud-sqlite, bucket | DuckDB on Parquet, bucket |
+|---|---|---|---|---|
+| 4 | 5.5 MiB | 4.0 MiB | 4.1 MiB | 2.9 MiB |
+| 16 | 17 MiB | 8.5 MiB | 12 MiB | 9.5 MiB |
+| 64 | 65 MiB | 26 MiB | 41 MiB | 36 MiB |
+| 256 | 261 MiB | 98 MiB | 157 MiB | 140 MiB |
+**What this shows.**
+
+- **A row store pays for every column; a column store pays for the
+  columns it reads.** Summing one column locally took SQLite 6 → 65 ms
+  from 4 to 256 columns (10x), and DuckDB 1.8 → 2.5 ms (flat). From the
+  bucket, cloud-sqlite went 154 ms → 1.43 s, in step with the bytes
+  stored (4 → 157 MiB), while DuckDB on Parquet went 72 → 219 ms. The gap
+  on a first read from the bucket grows from 2x to 6.5x.
+- **The gap is bytes, not SQLite's engine, once the table is wide.** At
+  256 columns local SQLite needs 65 ms for the sum; from the bucket it
+  takes 1.43 s, nearly all of it fetching 157 MiB of rows to use one
+  column.
+- **Repeated queries fall off a cliff when the table outgrows the cache.**
+  At 64 columns and up, the decompressed table no longer fits the default
+  64 MB cache, so every repeat fetches it all again (0.4-1.4 s); at 4-16
+  columns repeats run at local speed. DuckDB re-fetches only the column
+  it needs each time (about 50 ms).
+- **Row-shaped work goes the other way.** Reading one whole row by key
+  stays a few microseconds in SQLite at any width, but takes DuckDB
+  0.6 → 4.9 ms locally, and 25 → 117 ms (cached) or 73 ms → 3.1 s (first
+  read) on Parquet, which has to visit every column's chunk. Inserting one
+  row: SQLite 0.15-0.2 ms and cloud-sqlite one round trip (24-25 ms) at
+  any width; DuckDB 0.7 → 14.6 ms locally.
+- **Storage:** at 256 columns, SQLite's file is 261 MiB, cloud-sqlite
+  157 MiB (compressed pages), Parquet 140 MiB, DuckDB's file 99 MiB.
+  On values that look random, a column layout saves little space.
+
+**What storing pages column-grouped in the bucket would save.** Option
+studied for cloud-sqlite: the merge step stores the pages of a table in
+groups of about 1 MiB, each group as its row-headers plus one stream per
+column, and rebuilds exact pages on read (SQLite would see no change).
+Measured by compressing the actual pages with zstd level 3, as stored
+today (`bench/colgroup_estimate.py`):
+
+| Data | Each page compressed alone (today) | Same, with a shared dictionary per 1 MiB | Column groups of 1 MiB |
+|---|---|---|---|
+| `orders` (formula data, very regular) | 27.3 MiB | 26.5 MiB | 16.4 MiB (1.66x smaller) |
+| 64-column table above | 39.9 MiB | 37.8 MiB | 30.0 MiB (1.33x smaller) |
+| 256-column table above (first 64 MiB) | 38.0 MiB | 35.8 MiB | 29.9 MiB (1.27x smaller) |
+
+Because SQLite must receive whole, exact pages, every column is still
+fetched: this saves 1.3-1.7x on bytes, but the cost of a scan still grows
+with the table's width.
 
 ## Recommendations for cloud-sqlite
 
