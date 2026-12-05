@@ -18,6 +18,8 @@ impl Machine {
     pub fn new(store: Arc<dyn Store>, tweak: impl FnOnce(&mut Config)) -> Machine {
         let mut cfg = Config::new(store);
         cfg.refresh_interval = std::time::Duration::ZERO;
+        // Tests collect garbage while nothing else runs: no grace period.
+        cfg.gc_grace = std::time::Duration::ZERO;
         tweak(&mut cfg);
         let vfs_name = format!("m{}", N.fetch_add(1, Ordering::SeqCst));
         let vfs = cloudsqlite::register(&vfs_name, cfg).unwrap();
@@ -28,6 +30,13 @@ impl Machine {
         let c = Connection::open_with_flags_and_vfs(db, flags, self.vfs_name.as_str()).unwrap();
         c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
         c
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        // A machine going away withdraws its readers-tracker records.
+        self.vfs.close_all();
     }
 }
 

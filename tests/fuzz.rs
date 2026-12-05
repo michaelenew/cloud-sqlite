@@ -139,7 +139,7 @@ struct Run {
     ours: Connection,
     reference: Connection,
     small_cache: bool,
-    stats: [u64; 8],
+    stats: [u64; 9],
 }
 
 impl Run {
@@ -158,7 +158,7 @@ impl Run {
         let reference = Connection::open_in_memory().unwrap();
         let ps = [1024, 4096, 8192, 65536][r.random_range(0..4)];
         let small_cache = r.random_bool(0.5);
-        let mut run = Run { seed, r, store, tweak, faults, machine, ours, reference, small_cache, stats: [0; 8] };
+        let mut run = Run { seed, r, store, tweak, faults, machine, ours, reference, small_cache, stats: [0; 9] };
         let schema = format!(
             "PRAGMA page_size={ps}; CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER, s TEXT, b BLOB); CREATE INDEX a_k ON a(k); \
              CREATE TABLE w(x TEXT PRIMARY KEY, y) WITHOUT ROWID;"
@@ -302,10 +302,33 @@ fn differential_fuzz() {
     let seeds = env("FUZZ_SEEDS", 24);
     let blocks = env("FUZZ_BLOCKS", 40);
     let seed0 = env("FUZZ_SEED0", 1);
-    let mut total = [0u64; 8];
+    let mut total = [0u64; 9];
     for seed in seed0..seed0 + seeds {
         let mut run = Run::new(seed);
+        // Sometimes a second machine holds a read transaction open across
+        // several blocks (and garbage collections): it must keep seeing
+        // exactly its snapshot.
+        let mut held: Option<(Machine, Connection, Vec<String>, u64)> = None;
         for i in 0..blocks {
+            if held.is_none() && run.r.random_bool(0.1) {
+                run.faults_off();
+                let t = run.tweak;
+                let m = Machine::new(run.store.clone(), |c| t.apply(c));
+                let c = m.open("f");
+                c.execute_batch("BEGIN").unwrap();
+                let snap = dump(&c).unwrap();
+                assert!(snap == dump(&run.reference).unwrap(), "seed {seed}: second machine sees a different state");
+                held = Some((m, c, snap, i + run.r.random_range(2..12)));
+            }
+            if let Some((_, c, snap, until)) = &held
+                && i >= *until
+            {
+                run.faults_off();
+                assert!(dump(c).unwrap() == *snap, "seed {seed}: held read transaction changed or lost data");
+                c.execute_batch("COMMIT").unwrap();
+                run.stats[8] += 1;
+                held = None;
+            }
             run.block();
             if run.r.random_bool(0.12) {
                 // Garbage collection with no retention at all, sometimes
@@ -335,7 +358,7 @@ fn differential_fuzz() {
             }
         }
         run.check("end");
-        for i in 0..8 {
+        for i in 0..9 {
             total[i] += run.stats[i];
         }
         eprintln!(
@@ -345,7 +368,7 @@ fn differential_fuzz() {
         );
     }
     eprintln!(
-        "totals: aborted-by-injected-fault={} crashes={} commits={} in-doubt={} (of which landed={}) failed-commits={} gc-runs={} objects-collected={}",
-        total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7]
+        "totals: aborted-by-injected-fault={} crashes={} commits={} in-doubt={} (of which landed={}) failed-commits={} gc-runs={} objects-collected={} held-reads-verified={}",
+        total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7], total[8]
     );
 }

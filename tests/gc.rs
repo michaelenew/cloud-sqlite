@@ -42,7 +42,7 @@ fn gc_frees_space_and_changes_nothing_visible() {
     let before = dump(&c).unwrap();
     let (n0, b0) = bytes(&store);
     // Retention 1 hour: everything here is recent, nothing may go.
-    let r: String = c.query_row("PRAGMA cloudsqlite_gc", [], |r| r.get(0)).unwrap();
+    let r: String = c.query_row("PRAGMA cloudsqlite_gc = 3600", [], |r| r.get(0)).unwrap();
     eprintln!("gc with 1h retention: {r}");
     assert!(r.starts_with("deleted=0 "), "{r}");
     // Retention 0: only what the newest version needs survives.
@@ -63,47 +63,118 @@ fn gc_frees_space_and_changes_nothing_visible() {
 }
 
 #[test]
-fn open_read_transaction_survives_gc_within_retention() {
+fn pinned_reader_is_protected_by_its_tracker_record() {
+    // No retention window at all: only the reader's own record keeps its
+    // version alive.
     let store = mem();
-    let w = setup(&store); // old history: garbage once retention passes
+    let w = setup(&store); // old history: garbage
     let wc = w.open("g");
-    std::thread::sleep(Duration::from_millis(400));
-    wc.execute_batch("UPDATE t SET v = 'pinned' WHERE id = 1").unwrap();
-    let pinned_at = std::time::Instant::now();
-    let reader = Machine::new(store.clone(), |c| c.mem_cache_bytes = 256 << 10); // tiny cache: must refetch
+    let reader = Machine::new(store.clone(), |c| c.mem_cache_bytes = 0); // no cache: every read goes to the bucket
     let rc = reader.open("g");
     rc.execute_batch("BEGIN").unwrap();
     let snapshot = dump(&rc).unwrap();
-    std::thread::sleep(Duration::from_millis(400));
     churn(&wc, 30);
     wc.execute_batch("PRAGMA cloudsqlite_checkpoint").unwrap();
-    // Retention reaches back just past the reader's version, not further.
-    let db = w.vfs.database("g").unwrap();
-    let r = db.gc(pinned_at.elapsed() + Duration::from_millis(150)).unwrap();
-    eprintln!("gc while reading: {r:?}");
-    assert!(r.objects_deleted > 0, "the old history should have been collected");
+    let r: String = wc.query_row("PRAGMA cloudsqlite_gc = 0", [], |r| r.get(0)).unwrap();
+    eprintln!("gc while a reader is pinned: {r}");
+    assert!(r.contains("live_readers=2"), "{r}");
+    assert!(!r.starts_with("deleted=0 "), "the history before the reader's version should go: {r}");
     // The pinned read transaction still sees its version, from the bucket.
     assert_eq!(dump(&rc).unwrap(), snapshot);
     rc.execute_batch("COMMIT").unwrap();
     assert_eq!(dump(&rc).unwrap(), dump(&wc).unwrap());
+    // Once it has moved on, its old version can go too.
+    reader.vfs.database("g").unwrap().heartbeat();
+    let r2: String = wc.query_row("PRAGMA cloudsqlite_gc = 0", [], |r| r.get(0)).unwrap();
+    eprintln!("gc after the reader moved on: {r2}");
+    assert!(!r2.starts_with("deleted=0 "), "{r2}");
+    assert_eq!(dump(&rc).unwrap(), dump(&wc).unwrap());
 }
 
 #[test]
-fn idle_reader_catches_up_after_its_log_entries_are_gone() {
+fn live_reader_keeps_protecting_by_heartbeat() {
+    let store = mem();
+    let w = Machine::new(store.clone(), |c| {
+        c.checkpoint_log_entries = 8;
+        c.gc_every_checkpoints = 0;
+        c.reader_lease = Duration::from_millis(400);
+    });
+    let wc = w.open("g");
+    wc.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES ('a')").unwrap();
+    churn_small(&wc, 20);
+    let reader = Machine::new(store.clone(), |c| {
+        c.mem_cache_bytes = 0;
+        c.tracker_interval = Duration::from_millis(50);
+    });
+    let rc = reader.open("g");
+    rc.execute_batch("BEGIN").unwrap();
+    let snapshot = dump(&rc).unwrap();
+    churn_small(&wc, 20);
+    wc.execute_batch("PRAGMA cloudsqlite_checkpoint").unwrap();
+    std::thread::sleep(Duration::from_millis(1000)); // well past the lease: only heartbeats keep it live
+    let r: String = wc.query_row("PRAGMA cloudsqlite_gc = 0", [], |r| r.get(0)).unwrap();
+    eprintln!("gc with a heartbeating reader: {r}");
+    assert!(r.contains("live_readers=2"), "{r}");
+    assert_eq!(dump(&rc).unwrap(), snapshot);
+    rc.execute_batch("COMMIT").unwrap();
+}
+
+#[test]
+fn expired_reader_stops_protecting_and_recovers_when_idle() {
+    let store = mem();
+    let w = Machine::new(store.clone(), |c| {
+        c.checkpoint_log_entries = 8;
+        c.gc_every_checkpoints = 0;
+        c.reader_lease = Duration::from_millis(200);
+    });
+    let wc = w.open("g");
+    wc.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES ('a')").unwrap();
+    churn_small(&wc, 20);
+    // A reader that stops reporting (as if it lost its connection).
+    let reader = Machine::new(store.clone(), |c| {
+        c.mem_cache_bytes = 0;
+        c.tracker_interval = Duration::from_secs(3600);
+        c.idle_recheck = Duration::ZERO;
+    });
+    let rc = reader.open("g");
+    rc.execute_batch("PRAGMA cache_size = 1; BEGIN").unwrap();
+    let snapshot = dump(&rc).unwrap();
+    churn_small(&wc, 30);
+    wc.execute_batch("PRAGMA cloudsqlite_checkpoint").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let r: String = wc.query_row("PRAGMA cloudsqlite_gc = 0", [], |r| r.get(0)).unwrap();
+    eprintln!("gc past the reader's lease: {r}");
+    assert!(r.contains("expired_readers=1"), "{r}");
+    // Its old transaction may have lost pages. It must then fail cleanly
+    // with an I/O error, never return wrong data.
+    match dump(&rc) {
+        Ok(d) => assert_eq!(d, snapshot),
+        Err(e) => eprintln!("expired reader's old transaction: {e}"),
+    }
+    let _ = rc.execute_batch("ROLLBACK");
+    // A new transaction reads the current version normally.
+    assert_eq!(dump(&rc).unwrap(), dump(&wc).unwrap());
+}
+
+#[test]
+fn machine_starting_up_pauses_gc() {
     let store = mem();
     let w = setup(&store);
     let wc = w.open("g");
-    let reader = Machine::new(store.clone(), |c| {
-        c.idle_recheck = Duration::ZERO;
-        c.mem_cache_bytes = 256 << 10;
-    });
-    let rc = reader.open("g");
-    dump(&rc).unwrap(); // the reader now sits on an old version
-    churn(&wc, 30);
-    wc.execute_batch("PRAGMA cloudsqlite_checkpoint").unwrap();
+    // Plant a "starting" record, as a machine writes before it has loaded anything.
+    use cloudsqlite::store::Store;
+    store.put("g/readers/00000000000000ff", cloudsqlite::tracker::Record::STARTING.encode().into_bytes(), cloudsqlite::store::PutMode::Overwrite).unwrap();
     let r: String = wc.query_row("PRAGMA cloudsqlite_gc = 0", [], |r| r.get(0)).unwrap();
-    eprintln!("gc behind an idle reader: {r}");
-    assert_eq!(dump(&rc).unwrap(), dump(&wc).unwrap());
+    assert!(r.starts_with("deleted=0 ") && r.contains("skipped=true"), "{r}");
+    store.delete("g/readers/00000000000000ff").unwrap();
+    let r: String = wc.query_row("PRAGMA cloudsqlite_gc = 0", [], |r| r.get(0)).unwrap();
+    assert!(!r.starts_with("deleted=0 "), "{r}");
+}
+
+fn churn_small(c: &rusqlite::Connection, rounds: usize) {
+    for r in 0..rounds {
+        c.execute_batch(&format!("UPDATE t SET v = '{r}' || v; INSERT INTO t(v) VALUES (printf('%0900d', {r}));")).unwrap();
+    }
 }
 
 #[test]

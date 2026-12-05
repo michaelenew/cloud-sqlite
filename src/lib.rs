@@ -16,6 +16,7 @@ pub mod lock;
 pub mod pagemap;
 pub mod scratch;
 pub mod store;
+pub mod tracker;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod vfs;

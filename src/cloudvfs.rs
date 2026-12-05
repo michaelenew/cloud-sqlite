@@ -1,7 +1,7 @@
 //! The VFS that SQLite sees: main database files backed by the engine,
 //! everything else (journals, temp files) backed by scratch files.
 
-use crate::engine::{Config, Database, Error, Overlay, Snapshot};
+use crate::engine::{Config, Database, Error, Overlay, Pinned, Snapshot};
 use crate::scratch::{ScratchConfig, ScratchFile, ScratchStats, Spill};
 use crate::vfs::{self, FileImpl, LOCK_NONE, LOCK_RESERVED, LOCK_SHARED, SQLITE_IOERR, SQLITE_OK, VfsImpl};
 use libsqlite3_sys as ffi;
@@ -40,7 +40,17 @@ impl CloudVfs {
     /// Forget all in-process state for `name`, as if this process restarted.
     /// Only safe when no connection has the database open.
     pub fn forget(&self, name: &str) {
-        self.dbs.lock().remove(name);
+        if let Some(d) = self.dbs.lock().remove(name) {
+            d.close();
+        }
+    }
+
+    /// Withdraw this machine's readers-tracker records: it will not read
+    /// these databases again (call before shutting down).
+    pub fn close_all(&self) {
+        for d in self.dbs.lock().values() {
+            d.close();
+        }
     }
 
     fn scratch_cfg(&self) -> ScratchConfig {
@@ -88,7 +98,7 @@ impl VfsImpl for CloudVfs {
             if self.cfg.read_only {
                 out = (out & !(ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE)) | ffi::SQLITE_OPEN_READONLY;
             }
-            return Ok((Box::new(MainFile { db, level: LOCK_NONE, pin: None, overlay: None }), out));
+            return Ok((Box::new(MainFile { db, level: LOCK_NONE, pin: None, overlay: None, txn: None }), out));
         }
         if flags & ffi::SQLITE_OPEN_WAL != 0 {
             return Err(vfs::SQLITE_CANTOPEN);
@@ -141,14 +151,16 @@ struct MainFile {
     db: Arc<Database>,
     level: c_int,
     /// The version this connection's current transaction reads.
-    pin: Option<Arc<Snapshot>>,
+    pin: Option<Pinned>,
     /// Changes of the current write transaction.
     overlay: Option<Overlay>,
+    /// Registers the write transaction with the readers tracker.
+    txn: Option<crate::tracker::TxnGuard>,
 }
 
 impl MainFile {
     fn snap(&self) -> Arc<Snapshot> {
-        self.pin.clone().unwrap_or_else(|| self.db.latest())
+        self.pin.as_ref().map(|p| p.snap.clone()).unwrap_or_else(|| self.db.latest())
     }
 
     fn page_size(&self) -> u32 {
@@ -168,6 +180,7 @@ impl MainFile {
     fn overlay(&mut self) -> &mut Overlay {
         if self.overlay.is_none() {
             self.overlay = Some(Overlay::new(&self.snap()));
+            self.txn = Some(crate::tracker::TxnGuard::new(&self.db.usage));
         }
         self.overlay.as_mut().unwrap()
     }
@@ -197,6 +210,7 @@ impl MainFile {
     }
 
     fn commit(&mut self) -> c_int {
+        let _txn = self.txn.take();
         let Some(ov) = self.overlay.take() else { return SQLITE_OK };
         if !ov.touched {
             return SQLITE_OK;
@@ -204,7 +218,7 @@ impl MainFile {
         let base = self.snap();
         match self.db.commit(&base, &ov) {
             Ok(s) => {
-                self.pin = Some(s);
+                self.pin = Some(self.db.pin(s));
                 SQLITE_OK
             }
             Err(e) => {
@@ -337,7 +351,7 @@ impl FileImpl for MainFile {
         let (rc, got) = self.db.locks.lock(self.level, want);
         if rc == SQLITE_OK && self.level == LOCK_NONE && got >= LOCK_SHARED {
             match self.db.snapshot_for_read() {
-                Ok(s) => self.pin = Some(s),
+                Ok(s) => self.pin = Some(self.db.pin(s)),
                 Err(e) => {
                     log::warn!("cannot start a read of {}: {e}", self.db.name);
                     self.level = self.db.locks.unlock(got, LOCK_NONE);
@@ -353,6 +367,7 @@ impl FileImpl for MainFile {
         if want < LOCK_RESERVED {
             // No commit happened (or it already took the overlay): discard.
             self.overlay = None;
+            self.txn = None;
         }
         if want == LOCK_NONE {
             self.pin = None;
@@ -396,8 +411,9 @@ impl FileImpl for MainFile {
                 };
                 Some(match self.db.gc(retention) {
                     Ok(r) => Ok(Some(format!(
-                        "deleted={} bytes_deleted={} seen={} oldest_version_kept={} oldest_checkpoint_kept={} delete_errors={}",
-                        r.objects_deleted, r.bytes_deleted, r.objects_seen, r.oldest_version_kept, r.oldest_checkpoint_kept, r.delete_errors
+                        "deleted={} bytes_deleted={} seen={} oldest_version_kept={} oldest_checkpoint_kept={} delete_errors={} live_readers={} expired_readers={} skipped={}",
+                        r.objects_deleted, r.bytes_deleted, r.objects_seen, r.oldest_version_kept, r.oldest_checkpoint_kept, r.delete_errors,
+                        r.live_readers, r.expired_readers, r.skipped
                     ))),
                     Err(e) => Err(e.to_string()),
                 })

@@ -53,9 +53,18 @@ pub struct Config {
     /// On open, fetch the page map and every b-tree interior page in the
     /// background, so cold lookups cost about one round trip.
     pub warm_on_open: bool,
-    /// Garbage collection keeps every version committed within this window,
-    /// so read transactions shorter than it never lose their pages.
+    /// Garbage collection keeps what live machines report using (see
+    /// `tracker`), and in addition every version committed within this
+    /// window. Zero: only what machines report.
     pub gc_retention: Duration,
+    /// Objects no version references yet (uploads of transactions in
+    /// progress, half-written checkpoints) are kept while younger than this.
+    pub gc_grace: Duration,
+    /// How often each machine rewrites its readers-tracker record.
+    pub tracker_interval: Duration,
+    /// A record not rewritten for this long belongs to a machine that is
+    /// gone; it stops protecting anything.
+    pub reader_lease: Duration,
     /// Run garbage collection in the background after every this many
     /// checkpoints written by this machine; 0 turns automatic runs off.
     pub gc_every_checkpoints: u32,
@@ -85,7 +94,10 @@ impl Config {
             upload_threads: 8,
             commit_retries: 3,
             warm_on_open: true,
-            gc_retention: Duration::from_secs(3600),
+            gc_retention: Duration::ZERO,
+            gc_grace: Duration::from_secs(15 * 60),
+            tracker_interval: Duration::from_secs(15),
+            reader_lease: Duration::from_secs(5 * 60),
             gc_every_checkpoints: 16,
             idle_recheck: Duration::from_secs(30),
         }
@@ -195,6 +207,10 @@ pub struct GcReport {
     pub objects_deleted: u64,
     pub bytes_deleted: u64,
     pub delete_errors: u64,
+    pub live_readers: u64,
+    pub expired_readers: u64,
+    /// Nothing was collected: a machine was starting up.
+    pub skipped: bool,
 }
 
 struct DbState {
@@ -218,6 +234,17 @@ pub struct Database {
     scan: Mutex<(u32, u32)>,
     me: std::sync::Weak<Database>,
     gc_running: std::sync::atomic::AtomicBool,
+    /// Random id of this machine's readers-tracker record.
+    pub machine_id: u64,
+    /// What this machine's connections are using right now.
+    pub usage: Arc<crate::tracker::Usage>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+/// A snapshot registered as in use by this machine.
+pub struct Pinned {
+    pub snap: Arc<Snapshot>,
+    _guard: crate::tracker::PinGuard,
 }
 
 fn page_is_hot(pgno: u32, p: &[u8]) -> bool {
@@ -225,7 +252,6 @@ fn page_is_hot(pgno: u32, p: &[u8]) -> bool {
     pgno == 1 || matches!(p.get(i), Some(0x02) | Some(0x05))
 }
 
-/// Run `f` over `items` on up to `threads` threads, keeping order.
 /// The "latest" hint: `version` or `version ckpt_version ckpt_id`.
 fn hint_text(v: u64, c: CkptRef) -> String {
     if c.is_none() { v.to_string() } else { format!("{v} {} {:016x}", c.version, c.id) }
@@ -241,6 +267,7 @@ fn parse_hint(s: &str) -> Option<(u64, Option<CkptRef>)> {
     Some((v, c))
 }
 
+/// Run `f` over `items` on up to `threads` threads, keeping order.
 pub fn par_map<T: Send, U: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) -> U + Sync) -> Vec<U> {
     if items.len() <= 1 || threads <= 1 {
         return items.into_iter().map(f).collect();
@@ -306,12 +333,36 @@ impl Database {
             scan: Mutex::new((0, 0)),
             me: me.clone(),
             gc_running: Default::default(),
+            machine_id: rand::random(),
+            usage: Default::default(),
+            closed: Default::default(),
         });
+        // Register before reading anything: until the first real record,
+        // "starting" stops garbage collection from deleting what we load.
+        db.put_record(crate::tracker::Record::STARTING);
         let snap = db.load_latest()?;
         let mut st = db.st.lock();
         st.latest = Arc::new(snap);
         st.checked = Some(Instant::now());
         drop(st);
+        db.heartbeat();
+        {
+            let weak = Arc::downgrade(&db);
+            let every = db.cfg.tracker_interval;
+            std::thread::Builder::new()
+                .name("cloudsqlite-tracker".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(every);
+                        let Some(d) = weak.upgrade() else { return };
+                        if d.closed.load(Relaxed) {
+                            return;
+                        }
+                        d.heartbeat();
+                    }
+                })
+                .expect("spawn");
+        }
         if db.cfg.warm_on_open {
             let d = db.clone();
             std::thread::Builder::new()
@@ -326,6 +377,61 @@ impl Database {
                 .expect("spawn");
         }
         Ok(db)
+    }
+
+    /// Register `snap` as in use until the returned value is dropped.
+    pub fn pin(&self, snap: Arc<Snapshot>) -> Pinned {
+        let g = crate::tracker::PinGuard::new(&self.usage, snap.version, snap.ckpt_ref().version);
+        Pinned { snap, _guard: g }
+    }
+
+    fn record_key(&self) -> String {
+        self.key(&format!("readers/{:016x}", self.machine_id))
+    }
+
+    fn put_record(&self, r: crate::tracker::Record) -> bool {
+        match self.store.put(&self.record_key(), r.encode().into_bytes(), PutMode::Overwrite) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("{}: could not write readers-tracker record: {e}", self.name);
+                false
+            }
+        }
+    }
+
+    /// What this machine may still read, as a tracker record.
+    pub fn current_record(&self) -> crate::tracker::Record {
+        if !self.usage.has_pins() {
+            // Idle: move to the newest version, so an idle machine does not
+            // hold back garbage collection.
+            let _ = self.refresh(false);
+        }
+        let l = self.latest();
+        let (mut v, mut c) = (l.version, l.ckpt_ref().version);
+        if let Some((pv, pc)) = self.usage.oldest_pin() {
+            v = v.min(pv);
+            c = c.min(pc);
+        }
+        crate::tracker::Record {
+            // Version 0 is the empty database: it needs nothing.
+            oldest_version: if v == 0 { u64::MAX } else { v },
+            oldest_ckpt: c,
+            write_txn_age_ms: self.usage.oldest_txn_age_ms(),
+        }
+    }
+
+    /// Rewrite this machine's tracker record now.
+    pub fn heartbeat(&self) -> bool {
+        if self.closed.load(Relaxed) {
+            return false;
+        }
+        self.put_record(self.current_record())
+    }
+
+    /// Stop reporting: this machine will not read the database again.
+    pub fn close(&self) {
+        self.closed.store(true, Relaxed);
+        let _ = self.store.delete(&self.record_key());
     }
 
     pub fn key(&self, rel: &str) -> String {
@@ -1006,22 +1112,70 @@ impl Database {
         if latest.version == 0 {
             return Ok(rep);
         }
-        let now = now_ms();
+        // Our own record first: its timestamp is the bucket's clock, which
+        // every other timestamp here is compared with.
+        if !self.heartbeat() {
+            return Err(Error::Unsupported("cannot write this machine's tracker record".into()));
+        }
+        let records = self.store.list(&self.key("readers/"), None)?;
+        let now = records.iter().find(|m| m.key == self.record_key()).map(|m| m.modified_ms).unwrap_or_else(now_ms);
+        let lease = self.cfg.reader_lease.as_millis() as u64;
+        let mut reader_v = latest.version;
+        let mut reader_c = u64::MAX;
+        // Unreferenced objects newer than this may belong to a transaction
+        // in progress somewhere.
+        let mut keep_since = now.saturating_sub(self.cfg.gc_grace.as_millis() as u64);
+        for m in &records {
+            if m.modified_ms + lease < now {
+                rep.expired_readers += 1;
+                // Long gone: tidy its record away.
+                if m.modified_ms + 24 * 3600 * 1000 < now {
+                    let _ = self.store.delete(&m.key);
+                }
+                continue;
+            }
+            let r = match self.store.get(&m.key) {
+                Ok(b) => crate::tracker::Record::parse(&String::from_utf8_lossy(&b)),
+                Err(StoreError::NotFound) => continue, // closed meanwhile
+                Err(e) => return Err(e.into()),
+            };
+            let Some(r) = r else { continue };
+            rep.live_readers += 1;
+            if r.oldest_version == 0 {
+                // A machine is starting up and does not know yet what it reads.
+                rep.skipped = true;
+                return Ok(rep);
+            }
+            reader_v = reader_v.min(r.oldest_version);
+            reader_c = reader_c.min(r.oldest_ckpt);
+            if let Some(age) = r.write_txn_age_ms {
+                // Generous: a minute of slack for upload timestamps.
+                keep_since = keep_since.min(m.modified_ms.saturating_sub(age + 60_000));
+            }
+        }
         let cutoff = now.saturating_sub(retention.as_millis() as u64);
         let logs = self.store.list(&self.key("log/"), None)?;
         let ver = |k: &str| k.rsplit('/').next().and_then(|x| x.parse::<u64>().ok());
-        // Oldest version that must stay readable.
+        // Oldest version that must stay readable: the oldest any live machine
+        // uses, and anything within the retention window.
         let vmin = logs
             .iter()
-            .filter(|m| m.modified_ms >= cutoff)
+            .filter(|m| retention > Duration::ZERO && m.modified_ms >= cutoff)
             .filter_map(|m| ver(&m.key))
             .filter(|v| *v <= latest.version)
             .min()
             .unwrap_or(latest.version)
-            .min(latest.version);
-        // The checkpoint it was built from. Readers of any retained version
-        // use that checkpoint or a newer one.
-        let cmin = self.read_log_header(vmin)?.ckpt.version;
+            .min(latest.version)
+            .min(reader_v);
+        // The checkpoint it was built from, or an older one a machine
+        // reports using. Snapshots are always built on that or newer.
+        let cmin = match self.read_log_header(vmin) {
+            Ok(h) => h.ckpt.version,
+            // Version 0 (no log) or already gone: rely on what readers report.
+            Err(Error::Store(StoreError::NotFound)) if reader_c != u64::MAX => reader_c,
+            Err(e) => return Err(e),
+        }
+        .min(reader_c);
         rep.oldest_version_kept = vmin;
         rep.oldest_checkpoint_kept = cmin;
 
@@ -1072,7 +1226,7 @@ impl Database {
             let metas = if dir == "log/" { logs.clone() } else if dir == "ckpt/" { ckpts.clone() } else { self.store.list(&self.key(dir), None)? };
             for m in metas {
                 rep.objects_seen += 1;
-                if live.contains(&m.key) || m.modified_ms >= cutoff {
+                if live.contains(&m.key) || m.modified_ms >= keep_since || (retention > Duration::ZERO && m.modified_ms >= cutoff) {
                     continue;
                 }
                 doomed.push((m.key, m.size));
