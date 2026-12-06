@@ -21,9 +21,6 @@ const HEAD_PROBE: u32 = 16 << 10;
 /// Bytes not wanted that a first read may take to bring the wanted column
 /// parts in the same request rather than a second one.
 const SPARE: u32 = 32 << 10;
-/// A row read in a run at most this long reads from the group's head to
-/// the run's end at once.
-const WHOLE_PROBE: u32 = 2 << 20;
 const BUILT_SHARDS: usize = 16;
 
 fn built_shard(loc: &Loc) -> usize {
@@ -484,70 +481,65 @@ impl Database {
         }
     }
 
-    /// Every page of the groups in runs at `locs`, whole. All go into the
-    /// cache. Neighbouring groups' columns come one read per column.
+    /// Every page of the groups in runs at `locs`, whole. Each run is read
+    /// whole (they are small) and kept, compressed, in the cache; only the
+    /// groups asked for are unpacked, and their pages cached.
     pub fn runs_whole(&self, locs: &[Loc]) -> Result<Vec<Vec<(u32, Arc<[u8]>)>>> {
-        let mut uniq: Vec<Loc> = vec![];
+        // Runs, with the heads of the groups wanted in each.
+        let mut runs: Vec<(ObjRef, u32, u32, Vec<u32>)> = vec![];
         for l in locs {
-            if !uniq.iter().any(|u| u.obj == l.obj && u.off == l.off) {
-                uniq.push(*l);
-            }
-        }
-        self.stats.page_fetches.fetch_add(uniq.len() as u64, Relaxed);
-        // Every part of a group lies between its head and the end of its
-        // run. If the groups wanted are most of that (a scan reading whole
-        // pages), or it is small (a row read in a small run), read it in one
-        // go: one round trip instead of heads first, then parts.
-        let mut built: Vec<Option<Vec<(u32, Arc<[u8]>)>>> = vec![None; uniq.len()];
-        if let Some(first) = uniq.iter().min_by_key(|l| l.off) {
-            let tail = first.tail();
-            let own: u64 = uniq.iter().filter(|l| l.obj == first.obj && l.off < first.off + tail).map(|l| l.span() as u64).sum();
-            if tail <= WHOLE_PROBE || own * 2 >= tail as u64 {
-                let b = self.get_range_par(&self.key(&first.obj.key()), first.off as u64, (first.off + tail) as u64)?;
-                let head = colgroup::parse_head(&b)?;
-                let run = head.run.ok_or_else(|| FormatError::Corrupt("column run head expected".into()))?;
-                self.keep_run_heads(first.obj.num(), first.off, &b, 0, first.off - run.back + run.heads_len);
-                // Every group whose head and parts came whole: the next
-                // read of this run then finds them cached.
-                let heads_end = (run.heads_len - run.back) as usize;
-                let mut at = 0usize;
-                while at < heads_end.min(b.len()) {
-                    let Ok(h) = colgroup::parse_head(&b[at..]) else { break };
-                    let off = first.off + at as u32;
-                    let next = at + h.head_len as usize;
-                    if at + h.total_len as usize <= b.len() {
-                        let i = uniq.iter().position(|u| u.obj == first.obj && u.off == off);
-                        if i.is_some() || !self.cache.contains(&Key { obj: first.obj, off }) {
-                            let mut v = vec![];
-                            for (slot, (pgno, page)) in colgroup::decode_at(&b, at)?.into_iter().enumerate() {
-                                let page: Arc<[u8]> = page.into();
-                                self.cache.insert(Key { obj: first.obj, off: off + slot as u32 }, Entry::Page(page.clone()), false);
-                                v.push((pgno, page));
-                            }
-                            if let Some(i) = i {
-                                built[i] = Some(v);
-                            }
-                        }
+            let (start, len) = (l.run_start(), l.span());
+            match runs.iter_mut().find(|r| r.0 == l.obj && r.1 == start) {
+                Some(r) => {
+                    if !r.3.contains(&l.off) {
+                        r.3.push(l.off);
                     }
-                    at = next;
                 }
+                None => runs.push((l.obj, start, len, vec![l.off])),
             }
         }
-        let rest: Vec<Loc> = uniq.iter().zip(&built).filter(|(_, b)| b.is_none()).map(|(l, _)| *l).collect();
-        if !rest.is_empty() {
-            for (l, v) in rest.iter().zip(self.runs_whole_parts(&rest)?) {
-                let i = uniq.iter().position(|u| u.obj == l.obj && u.off == l.off).unwrap();
-                built[i] = Some(v);
+        self.stats.page_fetches.fetch_add(locs.len() as u64, Relaxed);
+        let read = crate::engine::par_map(runs, self.cfg.fetch_threads.max(1), |(obj, start, len, heads)| -> Result<Vec<((u64, u32), Vec<(u32, Arc<[u8]>)>)>> {
+            let rk = Key { obj: ObjRef::group_part(obj.num()), off: start + 2 };
+            let b: Arc<[u8]> = match self.cache.get(&rk) {
+                Some(Entry::Page(b)) => b,
+                _ => {
+                    let b: Arc<[u8]> = self.get_range_par(&self.key(&obj.key()), start as u64, (start + len) as u64)?.into();
+                    let first = colgroup::parse_head(&b)?.run.ok_or_else(|| FormatError::Corrupt("column run head expected".into()))?;
+                    if first.back != 0 || first.len > len {
+                        return Err(FormatError::Corrupt("column run not where its location says".into()).into());
+                    }
+                    self.keep_run_heads(obj.num(), start, &b, 0, start + first.heads_len);
+                    self.cache.insert(rk, Entry::Page(b.clone()), false);
+                    b
+                }
+            };
+            let mut out = vec![];
+            for off in heads {
+                let pages = colgroup::decode_at(&b, (off - start) as usize)?;
+                let mut v = Vec::with_capacity(pages.len());
+                for (slot, (pgno, page)) in pages.into_iter().enumerate() {
+                    let page: Arc<[u8]> = page.into();
+                    self.cache.insert(Key { obj, off: off + slot as u32 }, Entry::Page(page.clone()), false);
+                    v.push((pgno, page));
+                }
+                out.push(((obj.0, off), v));
             }
+            Ok(out)
+        });
+        let mut by_head: HashMap<(u64, u32), Vec<(u32, Arc<[u8]>)>> = HashMap::new();
+        for r in read {
+            by_head.extend(r?);
         }
-        let built: Vec<Vec<(u32, Arc<[u8]>)>> = built.into_iter().map(|b| b.unwrap()).collect();
-        Ok(locs.iter().map(|l| built[uniq.iter().position(|u| u.obj == l.obj && u.off == l.off).unwrap()].clone()).collect())
+        locs.iter()
+            .map(|l| by_head.get(&(l.obj.0, l.off)).cloned().ok_or_else(|| FormatError::Corrupt(format!("column group at {} not in its run", l.off)).into()))
+            .collect()
     }
 
-    /// Range read of `[s, e)`, in pieces of at most 4 MiB fetched at once
+    /// Range read of `[s, e)`, in pieces of at most 512 KiB fetched at once
     /// when larger: one stream from object storage is slower than several.
     fn get_range_par(&self, key: &str, s: u64, e: u64) -> Result<Vec<u8>> {
-        const PIECE: u64 = 4 << 20;
+        const PIECE: u64 = 512 << 10;
         if e - s <= PIECE {
             return Ok(self.store.get_range(key, s, e)?);
         }
@@ -563,28 +555,6 @@ impl Database {
             }
         }
         Ok(out)
-    }
-
-    /// `runs_whole` for groups read from their heads and parts.
-    fn runs_whole_parts(&self, uniq: &[Loc]) -> Result<Vec<Vec<(u32, Arc<[u8]>)>>> {
-        let heads = self.run_heads(uniq)?;
-        let want: Vec<Vec<usize>> = heads.iter().map(|(h, _)| (0..h.parts.len()).collect()).collect();
-        let parts = self.run_parts(uniq, &heads, &want, false)?;
-        let mut built: Vec<Vec<(u32, Arc<[u8]>)>> = vec![];
-        for ((l, (head, _)), parts) in uniq.iter().zip(&heads).zip(parts) {
-            let skel = parts.get(&0).ok_or_else(|| FormatError::Corrupt("column group skeleton missing".into()))?;
-            let cols: Vec<Option<&[u8]>> = (0..head.columns()).map(|j| parts.get(&(j + 1)).map(|c| &c[..])).collect();
-            let pages = colgroup::build(head, skel, &cols, None)?;
-            let mut v = Vec::with_capacity(pages.len());
-            for (slot, (pgno, page)) in pages.into_iter().enumerate() {
-                let k = Key { obj: l.obj, off: l.off + slot as u32 };
-                let page: Arc<[u8]> = page.into();
-                self.cache.insert(k, Entry::Page(page.clone()), false);
-                v.push((pgno, page));
-            }
-            built.push(v);
-        }
-        Ok(built)
     }
 
     /// Decoded parts `want` (0: skeleton, 1 + j: column j) of the group at

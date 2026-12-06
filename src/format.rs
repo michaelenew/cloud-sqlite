@@ -101,7 +101,8 @@ pub fn ckpt_key(r: CkptRef) -> String {
     format!("ckpt/{:020}-{:016x}", r.version, r.id)
 }
 
-const RUN_UNIT: u32 = 4096;
+/// Runs start and end at multiples of this many bytes in their object.
+pub const RUN_UNIT: u32 = 1024;
 
 /// Where one page's bytes are: `len` bytes at `off` inside `obj`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,17 +121,17 @@ impl Loc {
         Loc { obj: ObjRef::group(id), off, len: ((slot as u32) << 24) | bytes }
     }
     /// Page `slot` of the group whose head is at `off` in a run in
-    /// `seg/{id}`. `own` are the group's own bytes (head and parts), `tail`
-    /// the bytes from its head to the run's end; both are kept in units of
-    /// 4 KiB, rounded up, so each must be under 16 MiB.
-    pub fn in_run(id: u64, off: u32, own: u32, tail: u32, slot: u8) -> Loc {
-        let units = |b: u32| b.div_ceil(RUN_UNIT);
-        assert!(units(own) < 1 << 12 && units(tail) < 1 << 12);
-        Loc { obj: ObjRef::run(id), off, len: ((slot as u32) << 24) | (units(tail) << 12) | units(own) }
+    /// `seg/{id}`. The run starts at `start` (a multiple of `RUN_UNIT`) and
+    /// takes `len` bytes (also a multiple, padding included); both are kept
+    /// in units of `RUN_UNIT`, so a run is under 4 MiB.
+    pub fn in_run(id: u64, off: u32, start: u32, len: u32, slot: u8) -> Loc {
+        assert!(start % RUN_UNIT == 0 && len % RUN_UNIT == 0 && off >= start && off < start + len);
+        let back = (off - start).div_ceil(RUN_UNIT);
+        assert!(back < 1 << 12 && len / RUN_UNIT < 1 << 12);
+        Loc { obj: ObjRef::run(id), off, len: ((slot as u32) << 24) | (back << 12) | (len / RUN_UNIT) }
     }
     /// Bytes of the object this page's range covers: for a page in a
-    /// column group, the whole group (in a run, the group's own bytes,
-    /// rounded up to 4 KiB, which are not all in one range).
+    /// column group, the whole group; in a run, the whole run.
     pub fn span(&self) -> u32 {
         match self.obj.kind() {
             4 => self.len & 0x00ff_ffff,
@@ -138,10 +139,17 @@ impl Loc {
             _ => self.len,
         }
     }
+    /// For a page in a run: where the run starts.
+    pub fn run_start(&self) -> u32 {
+        // `off` less the stored distance (rounded up) is at most RUN_UNIT - 1
+        // bytes before the start, which is a multiple of RUN_UNIT.
+        let back = (((self.len >> 12) & 0xfff) * RUN_UNIT) as u64;
+        ((self.off as u64 + RUN_UNIT as u64 - 1 - back) / RUN_UNIT as u64 * RUN_UNIT as u64) as u32
+    }
     /// For a page in a run: bytes from its group's head to the end of the
-    /// run (rounded up to 4 KiB), where all the group's parts are.
+    /// run, where all the group's parts are.
     pub fn tail(&self) -> u32 {
-        if self.obj.is_run() { ((self.len >> 12) & 0xfff) * RUN_UNIT } else { self.span() }
+        if self.obj.is_run() { self.run_start() + self.span() - self.off } else { self.span() }
     }
     /// Index of the page in its column group (0 if not in one).
     pub fn slot(&self) -> u8 {
@@ -530,5 +538,25 @@ mod tests {
         let d = CkptRoot::decode(&root.encode()).unwrap();
         assert_eq!(d.leaves, root.leaves);
         assert_eq!(d.r, root.r);
+    }
+}
+
+#[cfg(test)]
+mod run_loc_tests {
+    use super::*;
+
+    #[test]
+    fn run_locations_round_trip() {
+        for start in [0u32, 1024, 7 * 1024, 1 << 20] {
+            for len in [1024u32, 5 * 1024, (4 << 20) - 1024] {
+                for off in [start, start + 1, start + 1023, start + 1024, start + len / 2, start + len - 1] {
+                    if off >= start + len {
+                        continue;
+                    }
+                    let l = Loc::in_run(9, off, start, len, 3);
+                    assert_eq!((l.run_start(), l.span(), l.slot(), l.tail()), (start, len, 3, start + len - off), "start {start} len {len} off {off}");
+                }
+            }
+        }
     }
 }

@@ -703,6 +703,9 @@ pub fn decode_all(b: &[u8]) -> R<Vec<(u32, Vec<u8>)>> {
 /// offsets from `h`.
 pub fn decode_at(b: &[u8], h: usize) -> R<Vec<(u32, Vec<u8>)>> {
     let head = parse_head(b.get(h..).unwrap_or(&[]))?;
+    if head.run.is_some_and(|r| r.back as usize != h) {
+        return corrupt("column group not where its run says");
+    }
     if b.len() < h + head.total_len as usize {
         return corrupt("truncated column group");
     }

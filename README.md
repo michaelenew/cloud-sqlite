@@ -134,6 +134,13 @@ in two steps, with no settings and no change to your schema:
    followed by one compressed block per column. A group can still be turned
    back into exact SQLite pages, so anything that wants a whole page (a
    lookup, `SELECT *`, an update) gets one.
+   Neighbouring groups of a table are then laid out together as a *run*
+   of up to 2 MB: first every group's directory and skeleton, then column
+   0 of every group, column 1 of every group, and so on (like a Parquet
+   row group). A scan of one column reads a run's directories in one
+   request and that column for the whole run in another, rather than one
+   small request per group; a lookup still reads its group in one request
+   (from the group's directory to the end of the run).
 2. **Reading.** Before a statement runs, the VFS works out which columns of
    which tables it can touch (from SQLite's authorizer and its compiled
    program). While that statement runs, it hands SQLite *projected* pages:
@@ -164,8 +171,8 @@ Side effects to know about:
   (`temp.sqlite_schema`). An authorizer you set on the connection sees that
   read; if it refuses it, the statement simply gets whole pages. (Planning
   itself happens on a separate private connection.)
-- Databases merged by this version contain column groups, which older
-  versions of cloud-sqlite cannot read.
+- Databases merged by this version contain column groups and runs, which
+  older versions of cloud-sqlite cannot read.
 - Set `project_columns: false` to turn projection off; column groups are
   still written and read whole.
 

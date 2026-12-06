@@ -319,10 +319,10 @@ const GROUP_MIN_LEAVES: usize = 8;
 /// about this many bytes: a scan of one column then reads it in pieces of
 /// about this size rather than one small piece per group.
 const RUN_COLUMN_BYTES: usize = 128 << 10;
-/// At most this many bytes in a run: a row read in a run fetches from its
-/// group's head to the run's end in one request (`groups::WHOLE_PROBE`),
-/// so a run this small costs a lookup one read, as a lone group does. Wider
-/// tables get runs of fewer groups (scans then make more, smaller reads).
+/// At most this many bytes in a run: a row read fetches its whole run
+/// (`Database::runs_whole`), so a run this small costs a lookup about what a
+/// lone group did. Wider tables get runs of fewer groups (scans then make
+/// more, smaller reads). Runs must stay under 4 MiB (`Loc::in_run`).
 const RUN_MAX_BYTES: usize = 2 << 20;
 const RUN_MAX_GROUPS: usize = 128;
 
@@ -751,13 +751,14 @@ impl Database {
             return Ok(p);
         }
         // Being read ahead: wait for it rather than fetching it twice.
-        if self.fetcher.wait(&k, Duration::from_secs(30))
+        let fk = crate::readahead::fetch_key(loc);
+        if self.fetcher.wait(&fk, Duration::from_secs(30))
             && let Some(p) = self.cached(&k, pgno)
         {
             return Ok(p);
         }
         // Others missing it meanwhile wait for this fetch.
-        let _claim = self.fetcher.claim(&k);
+        let _claim = self.fetcher.claim(&fk);
         if loc.obj.is_group() {
             let slot = loc.slot() as usize;
             let pages = self.group_whole(loc)?;
@@ -1626,7 +1627,7 @@ impl Database {
         for (obj, pages) in by_obj {
             let Some(size) = sizes.get(&self.key(&obj.key())).copied() else { continue };
             let mut seen_groups = std::collections::HashSet::new();
-            let live: u64 = pages.iter().filter(|(_, l)| !l.obj.is_group() || seen_groups.insert(l.off)).map(|(_, l)| l.span() as u64).sum();
+            let live: u64 = pages.iter().filter(|(_, l)| !l.obj.is_group() || seen_groups.insert(if l.obj.is_run() { l.run_start() } else { l.off })).map(|(_, l)| l.span() as u64).sum();
             let small_or_dead = size < self.cfg.merge_below_bytes || live * 2 < size;
             small += small_or_dead as usize;
             if small_or_dead || disordered.contains(&obj.key()) {
@@ -1641,7 +1642,7 @@ impl Database {
         let mut chosen = vec![];
         for (_, obj, pages) in cands {
             let mut seen_groups = std::collections::HashSet::new();
-            let live: u64 = pages.iter().filter(|(_, l)| !l.obj.is_group() || seen_groups.insert(l.off)).map(|(_, l)| l.span() as u64).sum();
+            let live: u64 = pages.iter().filter(|(_, l)| !l.obj.is_group() || seen_groups.insert(if l.obj.is_run() { l.run_start() } else { l.off })).map(|(_, l)| l.span() as u64).sum();
             if live > budget && !chosen.is_empty() {
                 break;
             }
@@ -1699,18 +1700,17 @@ impl Database {
             v.sort_by_key(|(l, _)| l.off);
             let key = self.key(&v[0].0.obj.key());
             let mut out = vec![];
-            // The run read last: its range and its pages by offset of head.
-            let mut cur: Option<(u32, u32, HashMap<u32, HashMap<u32, Vec<u8>>>)> = None;
+            // The run read last: its start, and its groups' pages by offset
+            // of head.
+            let mut cur: Option<(u32, HashMap<u32, HashMap<u32, Vec<u8>>>)> = None;
             for (l, ps) in v {
-                if !cur.as_ref().is_some_and(|(s, e, _)| l.off >= *s && l.off < *e) {
-                    let probe = self.store.get_range(&key, l.off as u64, (l.off as usize + crate::colgroup::RUN_FIXED) as u64)?;
-                    let run = crate::colgroup::run_info(&probe)?;
-                    let start = l.off - run.back;
-                    let b = self.store.get_range(&key, start as u64, (start + run.len) as u64)?;
+                let start = l.run_start();
+                if cur.as_ref().map(|c| c.0) != Some(start) {
+                    let b = self.store.get_range(&key, start as u64, (start + l.span()) as u64)?;
                     let groups = crate::colgroup::decode_run(&b)?.into_iter().map(|(h, pages)| (start + h, pages.into_iter().collect())).collect();
-                    cur = Some((start, start + run.len, groups));
+                    cur = Some((start, groups));
                 }
-                let (_, _, groups) = cur.as_ref().unwrap();
+                let (_, groups) = cur.as_ref().unwrap();
                 let pages = groups.get(&l.off).ok_or_else(|| format::FormatError::Corrupt("merge: column group missing from its run".into()))?;
                 for p in ps {
                     let page = pages.get(&p).ok_or_else(|| format::FormatError::Corrupt(format!("merge: page {p} missing from its column group")))?;
@@ -1882,15 +1882,21 @@ impl Database {
                         body.extend_from_slice(&bytes);
                     }
                     Item::Run(groups, bytes) => {
+                        // Runs start and end on a multiple of RUN_UNIT: the
+                        // page map then holds where each run is exactly.
+                        let unit = format::RUN_UNIT as usize;
+                        body.resize(body.len().div_ceil(unit) * unit, 0);
                         let base = body.len() as u32;
-                        for (ps, h, own) in groups {
+                        let len = (bytes.len().div_ceil(unit) * unit) as u32;
+                        for (ps, h, _) in groups {
                             self.stats.grouped_pages.fetch_add(ps.len() as u64, Relaxed);
                             self.stats.run_pages.fetch_add(ps.len() as u64, Relaxed);
                             for (slot, p) in ps.into_iter().enumerate() {
-                                locs.push((p, Loc::in_run(id, base + h, own, bytes.len() as u32 - h, slot as u8)));
+                                locs.push((p, Loc::in_run(id, base + h, base, len, slot as u8)));
                             }
                         }
                         body.extend_from_slice(&bytes);
+                        body.resize(base as usize + len as usize, 0);
                     }
                 }
             }

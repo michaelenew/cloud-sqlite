@@ -63,6 +63,12 @@ fn joins(runs: &[format::Loc], l: &format::Loc) -> bool {
     runs.last().is_some_and(|r| r.obj == l.obj && l.off > r.off && l.off - r.off <= 1 << 20) && runs.len() < RUN_JOB_GROUPS
 }
 
+/// The key marking the fetch of the page at `loc` in flight: for a page in
+/// a run, the run's (runs are read whole); otherwise the page's.
+pub fn fetch_key(loc: &format::Loc) -> Key {
+    if loc.obj.is_run() { Key { obj: format::ObjRef::group_part(loc.obj.num()), off: loc.run_start() + 2 } } else { Key::from(loc) }
+}
+
 /// While the parts of the group at `loc` are being fetched for a projected
 /// scan, this key is in flight.
 pub fn projecting_key(loc: &format::Loc) -> Key {
@@ -169,13 +175,19 @@ impl Database {
             return 0;
         }
         {
+            // Pages in runs: a run is fetched whole, so it is in flight as one.
             let mut f = self.fetcher.inflight.lock();
+            let mut mine = std::collections::HashSet::new();
             locs.retain(|(_, l)| {
-                let k = Key::from(l);
+                let k = fetch_key(l);
+                if mine.contains(&k) {
+                    return true;
+                }
                 if f.contains_key(&k) {
                     return false;
                 }
                 f.insert(k, Arc::new(Flight::default()));
+                mine.insert(k);
                 true
             });
         }
@@ -183,7 +195,7 @@ impl Database {
         let n = locs.len();
         let mut jobs: Vec<Job> = vec![];
         for (p, l) in locs {
-            let k = Key::from(&l);
+            let k = fetch_key(&l);
             // A page in a run: with neighbouring groups of the run.
             if l.obj.is_run() {
                 match jobs.last_mut() {
@@ -715,8 +727,7 @@ impl Database {
         }
         let loc = self.locate(snap, pgno)?;
         let missing = loc.is_some_and(|l| {
-            let k = Key::from(&l);
-            let here = self.cache.contains(&k) || self.fetcher.in_flight(&k);
+            let here = self.cache.contains(&Key::from(&l)) || self.fetcher.in_flight(&fetch_key(&l));
             // A projected page is never cached whole: it is here if its
             // group's parts are ready or being fetched.
             let parts_here = projected.is_some_and(|keep| l.obj.is_group() && (self.has_projected(&l, keep) || self.fetcher.in_flight(&projecting_key(&l))));
