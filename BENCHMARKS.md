@@ -739,6 +739,86 @@ no difference); the main fuzz (`tests/fuzz.rs`, crashes, injected faults,
 garbage collection) picks a random group size too (150 seeds, 3,636
 commits, 574 crashes, no difference).
 
+## Under a hard memory cap (December 2026)
+
+How each system copes when the machine has little memory, as in a small
+container. Each test runs in its own process inside a memory-limited
+control group (cgroup): the kernel kills a process that goes over, as a
+container runtime would. Data: t with 4M rows (key k with 2M distinct
+values, a group g with 100, a number v, a unique ~20-character text s) and
+u with 2M rows, one per key: about 200 MB as an SQLite file, 110 MB as a
+DuckDB file. cloud-sqlite and the Parquet files live in MinIO behind the
+20 ms proxy. Six memory-hungry tests: GROUP BY over 2M keys, COUNT
+DISTINCT of the text, sorting all rows by the text, a window function
+(rank within each group), joining t to u, and writing a sorted copy of t.
+All systems give the same answers.
+
+**Tests finished out of 6, no settings changed**
+
+| Cap | Stock SQLite (local file) | cloud-sqlite | DuckDB (own file) | DuckDB (Parquet on S3) |
+|---:|---:|---:|---:|---:|
+| 32 MiB | 6 | - | - | - |
+| 64 MiB | 6 | 0 (killed on start) | 0 | 0 |
+| 128 MiB | 6 | 0 (killed on start) | 2 | 1 |
+| 256 MiB | 6 | 2 | 6 | 4 |
+| 1024 MiB | 6 | 6 | 6 | 6 |
+
+**DuckDB with settings** (`memory_limit` as a share of the cap, `threads`)
+
+| Settings | 64 MiB | 128 MiB | 256 MiB |
+|---|---:|---:|---:|
+| Own file, limit 50% | 2 | 6 | 6 |
+| Own file, limit 25% | 0 | 2 | 6 |
+| Own file, limit 50%, 1 thread | 6 | | |
+| Parquet on S3, limit 50% | 0 | 4 | 6 |
+| Parquet on S3, limit 50%, 1 thread | 2 | | |
+
+**Time when it does finish** (seconds; memory is the process's peak,
+which includes its program code)
+
+| Test | SQLite, 32 MiB | SQLite, 64 MiB | SQLite, 1024 MiB | DuckDB file, 64 MiB, limit 50% + 1 thread | DuckDB file, 256 MiB, defaults | cloud-sqlite, 1024 MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| GROUP BY 2M keys | 3.2 | 2.5 | 2.4 | 1.0 | 0.2 | 4.5 |
+| COUNT DISTINCT text | 128 | 54 | 12.7 | 1.8 | 0.6 | 387 |
+| Sort all rows | 3.3 | 3.6 | 2.5 | 2.3 | 0.6 | 7.5 |
+| Window rank | 6.6 | 5.8 | 5.3 | 2.3 | 0.4 | 8.9 |
+| Join 4M x 2M | 46 | 6.3 | 6.3 | 1.1 | 0.2 | 150 |
+| Write sorted copy | 6.6 | 5.8 | 3.9 | 6.1 | 1.4 | 4.9 |
+| Peak memory | 15 MB | 15 MB | 15 MB | 75-90 MB | 136-278 MB | 268-453 MB |
+
+Raw rows: `bench/results/memory-caps.jsonl` (`bench/memory.sh` runs it).
+
+**What this shows.**
+
+- **SQLite's engine needs almost no memory.** Stock SQLite ran every test
+  in about 15 MB of its own, at every cap down to 32 MiB, with no
+  settings: it streams rows and puts sorts and temporary indexes in
+  temporary files. What a small cap costs it is time: the cap also counts
+  the operating system's cache of those files, so below about 128 MiB
+  they are re-read from disk (COUNT DISTINCT 13 s → 54 s at 64 MiB,
+  128 s at 32 MiB).
+- **DuckDB needs a floor of working memory, and fails rather than slows
+  below it.** It reads the container's limit and sets its own budget to
+  80% of it, but its real use goes past that budget, so with no settings
+  it is killed below 256 MiB on most of these tests. Lowering its budget
+  turns kills into "Out of Memory" errors; only a lower budget plus one
+  thread got its own-file setup through 64 MiB. Reading Parquet from S3
+  needs more (256 MiB to finish everything), because downloads are held
+  in memory. When it does run, it is 2-10x faster than SQLite.
+- **cloud-sqlite does not inherit SQLite's thrift.** Its own layer takes
+  100-150 MB before SQLite does any work, so it is killed on start under
+  128 MiB. In a heap profile of a plain scan (98 MB at the peak), the
+  largest parts were fetched column data waiting to be decoded (30 MB, no
+  limit on how much is in flight), rebuilt pages (17 MB), decoded columns
+  (17 MB) and run directories (12 MB): several caches each with their own
+  limit and nothing capping the total. It also has a speed bug that this
+  study found: queries that mix a scan with heavy temporary-index work
+  (COUNT DISTINCT, the join) rebuild the same projected pages again and
+  again (387 s and 150 s, against 13 s and 6 s for stock SQLite).
+- **Found on the way and fixed:** a new cloud-sqlite database whose first
+  transaction was bigger than SQLite's page cache failed with a disk I/O
+  error (see `tests/basic.rs`, `first_transaction_bigger_than_the_page_cache`).
+
 ## Recommendations for cloud-sqlite
 
 1. **Default temporary files to local disk when the machine has one** (done,
