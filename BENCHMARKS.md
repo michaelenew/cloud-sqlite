@@ -552,7 +552,8 @@ Raw rows: `bench/results/columns-wide.jsonl` and
   separately with 1-64 threads). So the 256-column first read still takes
   1.6 s here, though it moves 45x fewer bytes. Real S3 serves thousands
   of requests a second in parallel, so this should drop substantially
-  there; that has not been measured.
+  there. (Measured since on a faster emulator: see the next section; at 256
+  columns this read takes 588 ms there.)
 - **Repeated queries on narrow tables pay a little CPU** for rebuilding
   pages from column blocks (5.6 → 16 ms at 4 columns). From 64 columns
   up, projection is faster than whole pages, because SQLite has less to
@@ -576,6 +577,88 @@ To reproduce: start the emulator as described under Reproducing, then
 `PROJECT=0` for whole pages). The benchmark merges after loading, runs a
 final cleanup so the stored size counts only live data, and reports bytes
 and requests for each first run.
+
+## A faster emulator, and how DuckDB's requests differ (December 2026)
+
+The moto emulator served at most about 350 requests a second, so it
+capped every result above that made many requests. The runs below use
+MinIO (an S3-compatible server; about 4,000 requests a second here) behind
+a new delay proxy written in Go (`bench/latency_proxy.go`, still 20 ms per
+request), which can carry hundreds of requests at once. The proxy can also
+log every request (start, first byte, last byte, size), so each query's
+traffic can be compared byte for byte. Same machine, same data, no
+settings.
+
+**Main battery (1M rows), first runs, time and traffic**
+
+| Query | cloud-sqlite (columns only) | cloud-sqlite (whole pages) | DuckDB, Parquet on S3 |
+|---|---|---|---|
+| GROUP BY | 846 ms, 230 req, 5.0 MiB | 835 ms, 100 req, 15.6 MiB | 81 ms, 11 req, 2.2 MiB |
+| Filter scan | 288 ms, 227 req, 6.5 MiB | 516 ms, 102 req, 16.1 MiB | 74 ms, 5 req, 1.4 MiB |
+| Join + GROUP BY | 1,146 ms, 214 req, 8.6 MiB | 1,103 ms, 103 req, 15.6 MiB | 146 ms, 22 req, 6.0 MiB |
+| Point lookup | 52 ms, 5 req | 50 ms, 4 req | 74 ms, 4 req |
+
+Repeated (cached) runs: GROUP BY 438 / 419 ms, filter 50 / 79 ms, join
+859 / 810 ms (columns only / whole pages). The repeated GROUP BY and join
+are set by SQLite's own CPU work, not by fetching.
+
+**Width study (200,000 rows), sum of one column, first run**
+
+| Columns | Columns only | Whole pages | DuckDB, Parquet on S3 |
+|---:|---|---|---|
+| 4 | 114 ms, 19 req, 1.3 MiB | 122 ms, 8 req, 2.5 MiB | 72 ms, 4 req, 0.9 MiB |
+| 16 | 138 ms, 58 req, 1.5 MiB | 207 ms, 24 req, 9.1 MiB | 75 ms, 4 req, 0.9 MiB |
+| 64 | 187 ms, 142 req, 1.9 MiB | 596 ms, 86 req, 34.9 MiB | 77 ms, 4 req, 0.9 MiB |
+| 256 | 588 ms, 314 req, 4.1 MiB | 1,883 ms, 331 req, 143.6 MiB | 85 ms, 4 req, 0.9 MiB |
+
+Repeated at 256 columns: 83 ms (columns only), 189 ms (whole pages),
+57 ms (DuckDB). Whole row by key at 256 columns, first run: cloud-sqlite
+77 ms and 1.4 MiB; DuckDB 386 ms and 85 MiB, because it reads every
+column chunk of a row group to rebuild one row.
+
+**Request profile, 256 columns, first runs** (from the proxy's request log)
+
+| | Requests | Fetched | Typical request | Most at once | Rounds in a row | Time |
+|---|---:|---:|---:|---:|---:|---:|
+| DuckDB, sum of one column | 4 | 0.9 MiB | 370 KiB | 2 | 3 | 80 ms |
+| cloud-sqlite, columns only | 312 | 4.1 MiB | 12 KiB | 65 | 11 | 498 ms |
+| cloud-sqlite, whole pages | 345 | 147 MiB | 494 KiB | 12 | 39 | 1,907 ms |
+| DuckDB, whole row by key | 46 | 85 MiB | 2 MiB | 16 | 7 | 397 ms |
+| cloud-sqlite, whole row by key | 15 | 1.4 MiB | 2 KiB | 10 | 3 | 78 ms |
+
+"Rounds in a row" is the longest chain of requests where each one started
+only after another had finished; at 20 ms each, that chain sets the
+lowest possible time.
+
+**What this shows.**
+
+- **DuckDB's scan is three round trips, whatever the width:** read the
+  file's footer (the table of contents), then fetch the one column's
+  chunks in two large reads. Parquet keeps each column of about 122,000
+  rows in one continuous run of bytes, so one request gets a lot of one
+  column.
+- **cloud-sqlite now fetches few bytes, but in many small pieces.** A
+  column group holds at most 256 pages (about 1 MiB of rows), so a
+  256-column table has only a few hundred rows per group, and one column
+  of one group is a few KiB. The scan makes about one request per group
+  (312), and even with 65 in flight it needs 11 rounds, because it learns
+  where the next groups are only as it walks the table.
+- **Bytes are fixed, requests are not.** Projection cut the bytes 35x at
+  256 columns, and the time 3.2x. The remaining gap to DuckDB (588 vs
+  85 ms) is almost all request count and rounds, not bytes.
+- **Where cloud-sqlite wins:** single-row work. A whole-row lookup is 3
+  rounds and 1.4 MiB against DuckDB's 85 MiB; a one-row insert is one
+  round trip (25 ms), which DuckDB cannot do on a bucket at all.
+
+**What would close the gap** (not built; a design choice): store the
+column blocks of many consecutive groups next to each other, column by
+column, so one range read returns a column for, say, 100,000 rows, as
+Parquet does. The file format SQLite sees would not change; only how
+merging lays out the bytes in the bucket. A scan would then need a handful
+of requests instead of one per group, and a directory read up front would
+tell the reader where every group is, cutting the rounds.
+
+Raw rows: `bench/results/minio-battery.jsonl` and `minio-wide.jsonl`.
 
 ## Recommendations for cloud-sqlite
 
@@ -610,6 +693,20 @@ SKIP_UPDATES=1 LABEL=sqlite-local-noupdates SYSTEMS=sqlite-local ./run.sh  # res
 # Read-ahead off (READ_AHEAD=0), covering indexes (COVERING=1), request
 # counters around the bulk update on stderr (BENCH_STATS=1):
 SCRATCH_DIR=/tmp/scratch COVERING=1 LABEL=cloud-s3-localtemp-covering SYSTEMS=cloud-s3 ./run.sh
+```
+
+MinIO and the Go delay proxy (the "faster emulator" section):
+
+```sh
+go install github.com/minio/minio@latest
+MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin \
+  minio server /tmp/minio-data --address 127.0.0.1:9000 &
+# create bucket csq (e.g. with the mc client or any S3 tool), then:
+go build -o latency_proxy bench/latency_proxy.go
+STATS_PORT=9020 ./latency_proxy 9010 127.0.0.1:9000 20 &   # REQLOG=file logs each request
+export S3_ENDPOINT=http://127.0.0.1:9010 S3_KEY=minioadmin S3_SECRET=minioadmin PROXY_STATS=9020
+cd bench && ROWS=1000000 DIR=/tmp/bench ./run.sh
+WIDTH=256 cargo run --release --bin wide cloud-s3          # PROJECT=0 for whole pages
 ```
 
 Raw results of the runs above: `bench/results/`.
