@@ -44,6 +44,10 @@ about 30% as noise.
   table took 1.43 s from the bucket against 219 ms for DuckDB on Parquet
   (2x apart at 4 columns). Reading or inserting single rows goes the other
   way. See "Wider tables".
+- **Since then, cloud-sqlite fetches only the columns a query reads.**
+  Summing one column of that 256-column table now fetches 3.4 MiB instead
+  of 155 MiB; the time on the S3 emulator (1.6 s) is now set by its limit
+  of about 350 requests a second, not by bytes. See "Column-shaped reads".
 - **A column-store extension for SQLite (stanchion) did not help.** It runs
   on cloud-sqlite unchanged and gives correct answers, but it was slower
   than a plain table on almost every test, and 4-7x slower on a first read
@@ -454,7 +458,9 @@ today (`bench/colgroup_estimate.py`):
 
 Because SQLite must receive whole, exact pages, every column is still
 fetched: this saves 1.3-1.7x on bytes, but the cost of a scan still grows
-with the table's width.
+with the table's width. (This was then built, together with projected
+pages that let a query skip the columns it does not read: see
+[Column-shaped reads](#column-shaped-reads-december-2026).)
 
 ## New defaults: local disk for the cache and temporary files (December 2026)
 
@@ -483,6 +489,93 @@ every column, which is the next problem to solve.
 Keeping pages compressed in memory was considered too and not done: with a
 disk cache behind the memory cache, it would only trade a disk read for a
 decompression on every access.
+
+## Column-shaped reads (December 2026)
+
+cloud-sqlite now fetches only the columns a query reads (how it works:
+README, [Column-shaped reads](README.md#column-shaped-reads)). In short,
+merging stores each large table as column groups (about 1 MiB of rows
+each: row ids, then one compressed block per column), and while a
+read-only query runs, SQLite is handed pages in which the columns it does
+not read are NULL, built from just the blocks it needs.
+
+Same width study as above (200,000 rows, S3 emulator with 20 ms per
+request, no settings), with the table merged after loading. "Whole pages"
+is the same build and the same stored data with projection turned off
+(`PROJECT=0`); "before" is the earlier result with the old layout
+(`localdisk-wide.jsonl` for 64 and 256 columns, `wide.jsonl` for 4 and 16).
+
+**Sum of one column, first run (nothing cached)**
+
+| Columns | Before | Whole pages | Columns only | Fetched, whole pages | Fetched, columns only |
+|---|---:|---:|---:|---:|---:|
+| 4 | 154 ms | 170 ms | 145 ms | 2.9 MiB | 1.3 MiB |
+| 16 | 265 ms | 279 ms | 199 ms | 9.1 MiB | 2.0 MiB |
+| 64 | 597 ms | 693 ms | 460 ms | 37.7 MiB | 2.3 MiB |
+| 256 | 1,665 ms | 2,422 ms | 1,602 ms | 154.9 MiB | 3.4 MiB |
+
+The other first-run queries (a filter on one column, a GROUP BY of one
+column summing another) fetched 1.3-3.7 MiB at every width with
+projection, against 2.9-155 MiB without.
+
+**Same queries, repeated (cached)**
+
+| Columns | Sum, whole pages | Sum, columns only | GROUP BY, whole pages | GROUP BY, columns only |
+|---|---:|---:|---:|---:|
+| 4 | 5.6 ms | 16 ms | 53 ms | 56 ms |
+| 16 | 8.7 ms | 17 ms | 47 ms | 55 ms |
+| 64 | 28 ms | 28 ms | 70 ms | 64 ms |
+| 256 | 165 ms | 99 ms | 191 ms | 136 ms |
+
+**Other effects**
+
+| Columns | Stored, before | Stored, column groups | Whole row by key, first (whole pages / columns only) | Merge after load |
+|---|---:|---:|---:|---:|
+| 4 | 4.1 MiB | 2.4 MiB | 82 / 80 ms | 1.8 s |
+| 16 | 12 MiB | 7.9 MiB | 83 / 83 ms | 2.1 s |
+| 64 | 41 MiB | 30.5 MiB | 87 / 83 ms | 2.7 s |
+| 256 | 157 MiB | 126 MiB | 115 / 117 ms | 7.9 s (4 passes) |
+
+Raw rows: `bench/results/columns-wide.jsonl` and
+`columns-wide-off.jsonl`.
+
+**What this shows.**
+
+- **Bytes no longer grow with the width.** Reading one column of the
+  256-column table fetched 3.4 MiB instead of 155 MiB (45x less); at 64
+  columns 2.3 MiB instead of 38 MiB (16x). What is still fetched is the
+  column itself, the row ids, and each group's small directory.
+- **Time on this emulator is now set by the number of requests, not
+  bytes.** A projected scan makes about one request per group (about 300
+  for the 256-column table), and the moto emulator serves at most about
+  350 requests a second however many are sent at once (measured
+  separately with 1-64 threads). So the 256-column first read still takes
+  1.6 s here, though it moves 45x fewer bytes. Real S3 serves thousands
+  of requests a second in parallel, so this should drop substantially
+  there; that has not been measured.
+- **Repeated queries on narrow tables pay a little CPU** for rebuilding
+  pages from column blocks (5.6 → 16 ms at 4 columns). From 64 columns
+  up, projection is faster than whole pages, because SQLite has less to
+  read in each row.
+- **Column groups store 1.2-1.7x smaller** than pages compressed one by
+  one, as the earlier estimate predicted.
+- **Row-shaped work is unchanged.** A whole-row lookup costs the same with
+  or without projection; inserting one row is still one round trip
+  (25 ms) at every width.
+- **A gap found on the way:** with whole pages, the 256-column scan
+  fetched 155 MiB from 126 MiB stored, so some groups were fetched twice
+  (when SQLite catches up with read-ahead, it can fetch a group that a
+  background read is already fetching). Not yet fixed; projected scans
+  are not affected.
+- **Merging takes time once** (2-8 s here, done by the writer in the
+  background in normal use). Until a table has been merged, its pages are
+  read whole, as before.
+
+To reproduce: start the emulator as described under Reproducing, then
+`WIDTH=256 cargo run --release --bin wide cloud-s3` in `bench/` (add
+`PROJECT=0` for whole pages). The benchmark merges after loading, runs a
+final cleanup so the stored size counts only live data, and reports bytes
+and requests for each first run.
 
 ## Recommendations for cloud-sqlite
 

@@ -251,6 +251,14 @@ fn cloud_open(store: Arc<dyn cloudsqlite::store::Store>, n: &std::sync::atomic::
     if let Ok(d) = std::env::var("SCRATCH_DIR") {
         cfg.scratch_dir = Some(d.into());
     }
+    // Refresh this machine's readers-tracker record often, so the cleanup
+    // after merging may delete what the merge replaced.
+    cfg.tracker_interval = Duration::from_millis(200);
+    // Objects younger than the grace period are never deleted; everything
+    // here is young, and this process is the only writer.
+    cfg.gc_grace = Duration::ZERO;
+    // PROJECT=0: whole pages only, to compare.
+    cfg.project_columns = env("PROJECT", "1") != "0";
     if let Ok(mb) = std::env::var("CACHE_MB") {
         cfg.mem_cache_bytes = mb.parse::<usize>().unwrap() << 20;
     }
@@ -317,7 +325,11 @@ fn main() {
             }
             emit(&cx.system, width, "merge", ms(t.elapsed()), &format!(",\"passes\":{passes}"));
             // Delete what the merges replaced, so the size below is what is live.
-            c.batch("PRAGMA cloudsqlite_gc = 0; PRAGMA cloudsqlite_gc = 0;");
+            // Cleanup keeps the checkpoint the newest commit was built on: one
+            // more commit (that changes no data) lets it drop the pre-merge one.
+            c.batch("CREATE TABLE gc_nudge(x); DROP TABLE gc_nudge;");
+            std::thread::sleep(Duration::from_secs(1));
+            c.batch("PRAGMA cloudsqlite_gc = 0");
             drop(c);
             let bytes: u64 = store.list(&format!("wide-{}/wide/", std::process::id()), None).unwrap().iter().map(|m| m.size).sum();
             size_mib = bytes as f64 / 1048576.0;
