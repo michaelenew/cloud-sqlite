@@ -387,16 +387,31 @@ impl FileImpl for MainFile {
             return SQLITE_OK;
         }
         let mut ps = self.page_size();
+        let header_ps = (off == 0 && buf.len() >= 100).then(|| match u16::from_be_bytes([buf[16], buf[17]]) {
+            1 => 65536,
+            n => n as u32,
+        });
         if ps == 0 {
-            // New database: learn the page size from the header being written.
-            if off != 0 || buf.len() < 100 {
-                return ffi::SQLITE_IOERR_WRITE;
-            }
-            ps = match u16::from_be_bytes([buf[16], buf[17]]) {
-                1 => 65536,
-                n => n as u32,
+            // New database: learn the page size from the header being
+            // written or, when SQLite writes other pages first (a first
+            // transaction too big for its page cache spills pages before
+            // page 1 is written), from the size of the write: SQLite writes
+            // the main database in whole pages.
+            let n = buf.len() as u64;
+            ps = match header_ps {
+                Some(h) => h,
+                None if n.is_power_of_two() && (512..=65536).contains(&n) && off % n == 0 => n as u32,
+                None => {
+                    log::error!("write before the page size is known (off={off} len={})", buf.len());
+                    return ffi::SQLITE_IOERR_WRITE;
+                }
             };
             self.overlay().page_size = ps;
+        } else if let Some(h) = header_ps
+            && h != ps
+        {
+            log::error!("page 1 says page size {h}, but pages of {ps} bytes were written: changing page size is not supported");
+            return ffi::SQLITE_IOERR_WRITE;
         }
         let ps64 = ps as u64;
         let pgno = (off / ps64) as u32 + 1;

@@ -152,3 +152,31 @@ fn statement_hook_leaves_connection_state_alone() {
     let e = c.execute("INSERT INTO nosuch VALUES (1)", []).unwrap_err();
     assert!(e.to_string().contains("nosuch"), "{e}");
 }
+
+/// A new database whose first transaction is too big for SQLite's page
+/// cache: SQLite writes pages out before page 1 (which holds the page size),
+/// so the page size has to be learned from those writes.
+#[test]
+fn first_transaction_bigger_than_the_page_cache() {
+    for journal in ["DELETE", "WAL"] {
+        let store = mem();
+        let a = Machine::new(store.clone(), |_| {});
+        let c = a.open("big");
+        c.execute_batch(&format!(
+            "PRAGMA journal_mode={journal}; PRAGMA cache_size=10;
+             BEGIN;
+             CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT);
+             WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x<20000)
+             INSERT INTO t SELECT x, printf('%050d', x) FROM r;
+             COMMIT;"
+        ))
+        .unwrap();
+        let b = Machine::new(store, |_| {});
+        let c2 = b.open("big");
+        let (n, s): (i64, i64) = c2.query_row("SELECT count(*), sum(length(s)) FROM t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((n, s), (20000, 20000 * 50), "{journal}");
+        assert_eq!(dump(&c).unwrap(), dump(&c2).unwrap());
+        let ok: String = c2.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(ok, "ok");
+    }
+}
