@@ -29,6 +29,7 @@ struct Tweak {
     ckpt_pages: usize,
     compression: i32,
     scratch: usize,
+    group: usize,
 }
 
 impl Tweak {
@@ -41,6 +42,7 @@ impl Tweak {
             ckpt_pages: [40, 5000][r.random_range(0..2)],
             compression: r.random_range(0..2),
             scratch: [256 << 10, 8 << 20][r.random_range(0..2)],
+            group: [8 << 10, 64 << 10, 1 << 20][r.random_range(0..3)],
         }
     }
     fn apply(self, c: &mut Config) {
@@ -52,6 +54,7 @@ impl Tweak {
         c.checkpoint_pages = self.ckpt_pages;
         c.compression_level = self.compression;
         c.scratch_mem_bytes = self.scratch;
+        c.group_bytes = self.group;
         c.commit_retries = 2;
     }
 }

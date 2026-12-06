@@ -702,7 +702,7 @@ impl FileImpl for MainFile {
                 let c = &self.db.cache.stats;
                 let d = &self.db.stats;
                 Some(Ok(Some(format!(
-                    "version={} gets={} get_bytes={} puts={} put_bytes={} lists={} cache_hits={} cache_misses={} cache_used={} commits={} conflicts={} checkpoints={} staged_pages={} page_fetches={} prefetched_pages={} projected_pages={} grouped_pages={} hinted_streams={} detected_streams={}",
+                    "version={} gets={} get_bytes={} puts={} put_bytes={} lists={} cache_hits={} cache_misses={} cache_used={} commits={} conflicts={} checkpoints={} staged_pages={} page_fetches={} prefetched_pages={} projected_pages={} grouped_pages={} run_pages={} hinted_streams={} detected_streams={}",
                     self.snap().version,
                     s.gets.load(Relaxed),
                     s.get_bytes.load(Relaxed),
@@ -720,6 +720,7 @@ impl FileImpl for MainFile {
                     d.prefetched_pages.load(Relaxed),
                     d.projected_pages.load(Relaxed),
                     d.grouped_pages.load(Relaxed),
+                    d.run_pages.load(Relaxed),
                     d.hinted_streams.load(Relaxed),
                     d.detected_streams.load(Relaxed),
                 ))))

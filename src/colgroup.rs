@@ -33,6 +33,22 @@
 //!
 //! The page map points each page at its group with the length of the head,
 //! so the head is one exact read; it says where every part is.
+//!
+//! On a wide table a group holds few rows, so one column of one group is a
+//! few KiB, and a scan of that column would make one small request per
+//! group. Merging therefore lays neighbouring groups of a table out
+//! together as a *run* (version 2 heads, see `lay_out_run`):
+//!
+//! ```text
+//! head 0, head 1, ... head K-1   (each: directory with part offsets, skeleton)
+//! column 0 of groups 0..K, column 1 of groups 0..K, ...
+//! ```
+//!
+//! A scan of one column then reads the heads of the run in one request and
+//! the column for the whole run in another, like a column chunk in Parquet.
+//! Each group's parts are still compressed on their own, so a page is
+//! rebuilt exactly as before; a row read fetches its group's parts (or the
+//! rest of a small run in one read).
 
 use crate::format::{FormatError, compress_with, decompress_to};
 use crate::projection::{get_varint, put_varint};
@@ -45,8 +61,15 @@ const VERSION: u8 = 1;
 pub const MAX_PAGES: usize = 256;
 /// Groups are cut at about this many bytes of pages.
 pub const TARGET_BYTES: usize = 1 << 20;
+/// Groups laid out in a run (see `lay_out_run`).
+const VERSION_RUN: u8 = 2;
 const FIXED: usize = 11;
 const PART: usize = 13;
+/// Version 2 adds: head length (with padding), offset of the head in its
+/// run, the run's length, and the length of its heads; parts carry their
+/// offset.
+const FIXED2: usize = 27;
+const PART2: usize = 17;
 
 type R<T> = Result<T, FormatError>;
 fn corrupt<T>(s: impl Into<String>) -> R<T> {
@@ -72,7 +95,21 @@ pub struct Head {
     pub parts: Vec<Part>,
     /// Bytes of head, skeleton included.
     pub head_len: u32,
+    /// From the head's start to the end of its last part.
     pub total_len: u32,
+    /// For a group in a run: where it is in the run.
+    pub run: Option<Run>,
+}
+
+/// A group's place in its run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    /// Bytes from the run's start to this group's head.
+    pub back: u32,
+    /// The whole run's length.
+    pub len: u32,
+    /// Length of the run's heads, from its start: column parts follow.
+    pub heads_len: u32,
 }
 
 impl Head {
@@ -208,10 +245,36 @@ fn record(fields: &[(u64, &[u8])], keep: Option<&[bool]>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Encode leaf pages of one table (in tree order) as a group. Returns the
-/// group's bytes and the length of its head, or `None` if a page is not a
-/// table leaf page (the caller then stores pages one by one).
-pub fn encode(pages: &[(u32, &[u8])], usable: usize, level: i32) -> Option<(Vec<u8>, u32)> {
+/// One group's parts, compressed, before they are laid out.
+pub struct Encoded {
+    pub pages: u16,
+    pub page_size: u32,
+    pub reserve: u8,
+    /// Part 0 is the skeleton; part 1 + j is column j.
+    pub parts: Vec<EncPart>,
+}
+
+pub struct EncPart {
+    pub raw: u32,
+    pub crc: u32,
+    pub codec: u8,
+    pub stored: Vec<u8>,
+}
+
+impl Encoded {
+    /// Stored bytes of its column parts.
+    pub fn column_bytes(&self) -> usize {
+        self.parts[1..].iter().map(|p| p.stored.len()).sum()
+    }
+    pub fn stored_bytes(&self) -> usize {
+        self.parts.iter().map(|p| p.stored.len()).sum()
+    }
+}
+
+/// Split leaf pages of one table (in tree order) into a group's parts and
+/// compress them. `None` if a page is not a table leaf page (the caller
+/// then stores pages one by one).
+pub fn encode_parts(pages: &[(u32, &[u8])], usable: usize, level: i32) -> Option<Encoded> {
     if pages.is_empty() || pages.len() > MAX_PAGES {
         return None;
     }
@@ -247,47 +310,154 @@ pub fn encode(pages: &[(u32, &[u8])], usable: usize, level: i32) -> Option<(Vec<
             }
         }
     }
-    let raws: Vec<&[u8]> = std::iter::once(skel.as_slice()).chain(cols.iter().map(|c| c.as_slice())).collect();
-    let stored: Vec<(u8, Vec<u8>)> = raws
-        .iter()
-        .map(|r| match compress_with(r, level) {
-            Some(c) if c.len() < r.len() => (1, c),
-            _ => (0, r.to_vec()),
+    let parts = std::iter::once(&skel)
+        .chain(cols.iter())
+        .map(|r| {
+            let (codec, stored) = match compress_with(r, level) {
+                Some(c) if c.len() < r.len() => (1, c),
+                _ => (0, r.to_vec()),
+            };
+            EncPart { raw: r.len() as u32, crc: crc32(r), codec, stored }
         })
         .collect();
+    Some(Encoded { pages: pages.len() as u16, page_size: page_size as u32, reserve: (page_size - usable) as u8, parts })
+}
+
+/// Encode leaf pages of one table (in tree order) as a group. Returns the
+/// group's bytes and the length of its head, or `None` if a page is not a
+/// table leaf page.
+pub fn encode(pages: &[(u32, &[u8])], usable: usize, level: i32) -> Option<(Vec<u8>, u32)> {
+    lay_out(&encode_parts(pages, usable, level)?)
+}
+
+/// A group on its own (version 1): head, then its parts in order.
+pub fn lay_out(e: &Encoded) -> Option<(Vec<u8>, u32)> {
     let mut out = Vec::new();
     out.push(MAGIC);
     out.push(VERSION);
-    out.extend_from_slice(&(pages.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(raws.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(page_size as u32).to_le_bytes());
-    out.push((page_size - usable) as u8);
-    for (r, (codec, s)) in raws.iter().zip(&stored) {
-        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(r.len() as u32).to_le_bytes());
-        out.extend_from_slice(&crc32(r).to_le_bytes());
-        out.push(*codec);
+    out.extend_from_slice(&e.pages.to_le_bytes());
+    out.extend_from_slice(&(e.parts.len() as u16).to_le_bytes());
+    out.extend_from_slice(&e.page_size.to_le_bytes());
+    out.push(e.reserve);
+    for p in &e.parts {
+        out.extend_from_slice(&(p.stored.len() as u32).to_le_bytes());
+        out.extend_from_slice(&p.raw.to_le_bytes());
+        out.extend_from_slice(&p.crc.to_le_bytes());
+        out.push(p.codec);
     }
-    for (_, s) in &stored {
-        out.extend_from_slice(s);
+    for p in &e.parts {
+        out.extend_from_slice(&p.stored);
     }
-    let head_len = (FIXED + PART * raws.len() + stored[0].1.len()) as u32;
+    let head_len = (FIXED + PART * e.parts.len() + e.parts[0].stored.len()) as u32;
     if head_len >= 1 << 24 {
         return None;
     }
     Some((out, head_len))
 }
 
+/// Several neighbouring groups of one table laid out as a run (version 2):
+/// first every group's head, back to back, then column 0 of every group,
+/// column 1 of every group, and so on. A scan of one column then reads it
+/// for the whole run in one range read.
+///
+/// Returns the run's bytes and, for each group, where its head is in the
+/// run and how many bytes are its own (head and parts).
+pub fn lay_out_run(groups: &[Encoded]) -> Option<(Vec<u8>, Vec<(u32, u32)>)> {
+    if groups.is_empty() {
+        return None;
+    }
+    // Heads, each at least 256 bytes: keys of a group's pages are its
+    // head's offset plus their index.
+    let lens: Vec<usize> = groups.iter().map(|g| (FIXED2 + PART2 * g.parts.len() + g.parts[0].stored.len()).max(MAX_PAGES)).collect();
+    let heads_len: usize = lens.iter().sum();
+    let mut at = vec![0usize; groups.len()];
+    for i in 1..groups.len() {
+        at[i] = at[i - 1] + lens[i - 1];
+    }
+    // Where each column part goes.
+    let columns = groups.iter().map(|g| g.parts.len() - 1).max().unwrap_or(0);
+    let mut pos = heads_len;
+    let mut part_at: Vec<Vec<usize>> = groups.iter().map(|g| vec![0; g.parts.len()]).collect();
+    for j in 0..columns {
+        for (i, g) in groups.iter().enumerate() {
+            if let Some(p) = g.parts.get(1 + j) {
+                part_at[i][1 + j] = pos;
+                pos += p.stored.len();
+            }
+        }
+    }
+    let run_len = pos;
+    if run_len >= u32::MAX as usize / 2 {
+        return None;
+    }
+    let mut out = vec![0u8; run_len];
+    let mut shares = vec![];
+    for (i, g) in groups.iter().enumerate() {
+        let h = at[i];
+        part_at[i][0] = h + FIXED2 + PART2 * g.parts.len();
+        let mut w = Vec::with_capacity(lens[i]);
+        w.push(MAGIC);
+        w.push(VERSION_RUN);
+        w.extend_from_slice(&g.pages.to_le_bytes());
+        w.extend_from_slice(&(g.parts.len() as u16).to_le_bytes());
+        w.extend_from_slice(&g.page_size.to_le_bytes());
+        w.push(g.reserve);
+        w.extend_from_slice(&(lens[i] as u32).to_le_bytes());
+        w.extend_from_slice(&(h as u32).to_le_bytes());
+        w.extend_from_slice(&(run_len as u32).to_le_bytes());
+        w.extend_from_slice(&(heads_len as u32).to_le_bytes());
+        for (k, p) in g.parts.iter().enumerate() {
+            w.extend_from_slice(&((part_at[i][k] - h) as u32).to_le_bytes());
+            w.extend_from_slice(&(p.stored.len() as u32).to_le_bytes());
+            w.extend_from_slice(&p.raw.to_le_bytes());
+            w.extend_from_slice(&p.crc.to_le_bytes());
+            w.push(p.codec);
+        }
+        w.extend_from_slice(&g.parts[0].stored);
+        out[h..h + w.len()].copy_from_slice(&w);
+        for (k, p) in g.parts.iter().enumerate().skip(1) {
+            out[part_at[i][k]..part_at[i][k] + p.stored.len()].copy_from_slice(&p.stored);
+        }
+        shares.push((h as u32, (lens[i] + g.column_bytes()) as u32));
+    }
+    Some((out, shares))
+}
+
 /// Read the head at the start of `b` (at least the fixed part and the
 /// directory; the skeleton need not be there).
 pub fn parse_head(b: &[u8]) -> R<Head> {
-    if b.len() < FIXED || b[0] != MAGIC || b[1] != VERSION {
+    if b.len() < FIXED || b[0] != MAGIC || (b[1] != VERSION && b[1] != VERSION_RUN) {
         return corrupt("bad column group header");
     }
     let pages = u16::from_le_bytes([b[2], b[3]]);
     let n = u16::from_le_bytes([b[4], b[5]]) as usize;
     let page_size = u32::from_le_bytes(b[6..10].try_into().unwrap());
     let reserve = b[10];
+    let u32at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    if b[1] == VERSION_RUN {
+        if n == 0 || pages == 0 || b.len() < FIXED2 + PART2 * n {
+            return corrupt("truncated column group header");
+        }
+        let (head_len, back, run_len, heads_len) = (u32at(11), u32at(15), u32at(19), u32at(23));
+        if back >= heads_len || heads_len > run_len || head_len as u64 + back as u64 > heads_len as u64 {
+            return corrupt("bad column run header");
+        }
+        // Parts must lie inside the run.
+        let room = run_len - back;
+        let mut parts = Vec::with_capacity(n);
+        let mut total = head_len;
+        for i in 0..n {
+            let q = FIXED2 + PART2 * i;
+            let p = Part { off: u32at(q), stored: u32at(q + 4), raw: u32at(q + 8), crc: u32at(q + 12), codec: b[q + 16] };
+            let end = p.off.checked_add(p.stored).filter(|&e| e <= room).ok_or_else(|| FormatError::Corrupt("column part outside its run".into()))?;
+            if i == 0 && (p.off as usize != FIXED2 + PART2 * n || end > head_len) {
+                return corrupt("bad column run skeleton");
+            }
+            total = total.max(end);
+            parts.push(p);
+        }
+        return Ok(Head { pages, page_size, reserve, parts, head_len, total_len: total, run: Some(Run { back, len: run_len, heads_len }) });
+    }
     if n == 0 || pages == 0 || b.len() < FIXED + PART * n {
         return corrupt("truncated column group header");
     }
@@ -300,8 +470,24 @@ pub fn parse_head(b: &[u8]) -> R<Head> {
         off = off.checked_add(stored).ok_or_else(|| FormatError::Corrupt("column group too large".into()))?;
     }
     let head_len = parts[0].off + parts[0].stored;
-    Ok(Head { pages, page_size, reserve, parts, head_len, total_len: off })
+    Ok(Head { pages, page_size, reserve, parts, head_len, total_len: off, run: None })
 }
+
+/// Where the group whose head starts `b` is in its run, from the head's
+/// fixed part alone (`RUN_FIXED` bytes).
+pub fn run_info(b: &[u8]) -> R<Run> {
+    if b.len() < FIXED2 || b[0] != MAGIC || b[1] != VERSION_RUN {
+        return corrupt("not a column run head");
+    }
+    let u32at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let (back, len, heads_len) = (u32at(15), u32at(19), u32at(23));
+    if back >= heads_len || heads_len > len {
+        return corrupt("bad column run header");
+    }
+    Ok(Run { back, len, heads_len })
+}
+
+pub const RUN_FIXED: usize = FIXED2;
 
 /// Decompress part `p` from its stored bytes, checking it.
 pub fn decode_part(p: &Part, stored: &[u8]) -> R<Vec<u8>> {
@@ -510,15 +696,42 @@ pub fn build(head: &Head, skel: &[u8], cols: &[Option<&[u8]>], keep: Option<&[bo
 
 /// Decode a whole group held in `b` (from its first byte). Every page whole.
 pub fn decode_all(b: &[u8]) -> R<Vec<(u32, Vec<u8>)>> {
-    let head = parse_head(b)?;
-    if b.len() < head.total_len as usize {
+    decode_at(b, 0)
+}
+
+/// Decode the group whose head is at `h` in `b`; its parts are at their
+/// offsets from `h`.
+pub fn decode_at(b: &[u8], h: usize) -> R<Vec<(u32, Vec<u8>)>> {
+    let head = parse_head(b.get(h..).unwrap_or(&[]))?;
+    if b.len() < h + head.total_len as usize {
         return corrupt("truncated column group");
     }
-    let part = |p: &Part| decode_part(p, &b[p.off as usize..(p.off + p.stored) as usize]);
+    let part = |p: &Part| decode_part(p, &b[h + p.off as usize..h + (p.off + p.stored) as usize]);
     let skel = part(&head.parts[0])?;
     let cols: Vec<Vec<u8>> = head.parts[1..].iter().map(part).collect::<R<_>>()?;
     let refs: Vec<Option<&[u8]>> = cols.iter().map(|c| Some(c.as_slice())).collect();
     build(&head, &skel, &refs, None)
+}
+
+/// Decode every group of the run held in `b` (from the run's first byte).
+/// Returns, for each group, its head's offset in the run and its pages.
+pub fn decode_run(b: &[u8]) -> R<Vec<(u32, Vec<(u32, Vec<u8>)>)>> {
+    let first = parse_head(b)?;
+    let Some(run) = first.run else { return corrupt("not a column run") };
+    if run.back != 0 || b.len() < run.len as usize {
+        return corrupt("truncated column run");
+    }
+    let mut out = vec![];
+    let mut h = 0usize;
+    while h < run.heads_len as usize {
+        let head = parse_head(&b[h..])?;
+        if head.run.map(|r| (r.back as usize, r.len, r.heads_len)) != Some((h, run.len, run.heads_len)) {
+            return corrupt("column run heads disagree");
+        }
+        out.push((h as u32, decode_at(b, h)?));
+        h += head.head_len as usize;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

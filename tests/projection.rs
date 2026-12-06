@@ -199,6 +199,41 @@ fn projected_pages_read_back() {
                 part[(p as usize - 1) * ps..p as usize * ps].copy_from_slice(&page);
             }
         }
+        // The same groups laid out in runs give the same pages.
+        let chunks: Vec<&[u32]> = leaves.chunks(r.random_range(1..40)).collect();
+        for run in chunks.chunks(r.random_range(1..8)) {
+            let enc: Vec<colgroup::Encoded> = run
+                .iter()
+                .map(|chunk| {
+                    let pages: Vec<(u32, &[u8])> = chunk.iter().map(|p| (*p, &orig[(*p as usize - 1) * ps..*p as usize * ps])).collect();
+                    colgroup::encode_parts(&pages, usable, 3).expect("encodable")
+                })
+                .collect();
+            let (b, shares) = colgroup::lay_out_run(&enc).unwrap();
+            let decoded = colgroup::decode_run(&b).unwrap();
+            assert_eq!(decoded.len(), run.len());
+            let own: u32 = shares.iter().map(|s| s.1).sum();
+            assert!(own as usize <= b.len() && shares.windows(2).all(|w| w[1].0 >= w[0].0 + 256), "seed {seed}: run shares");
+            for ((h, pages), (sh, _)) in decoded.iter().zip(&shares) {
+                assert_eq!(h, sh);
+                for (p, page) in pages {
+                    let at = (*p as usize - 1) * ps;
+                    assert_eq!(&whole[at..at + ps], &page[..], "seed {seed}: page {p} from a run");
+                }
+                // Projected, from the head and the kept parts only.
+                let h = *h as usize;
+                let head = colgroup::parse_head(&b[h..]).unwrap();
+                assert!(head.run.is_some());
+                let part_of = |pt: &colgroup::Part| colgroup::decode_part(pt, &b[h + pt.off as usize..h + (pt.off + pt.stored) as usize]).unwrap();
+                let skel = part_of(&head.parts[0]);
+                let cols: Vec<Option<Vec<u8>>> = head.parts[1..].iter().enumerate().map(|(j, pt)| keep.get(j).copied().unwrap_or(false).then(|| part_of(pt))).collect();
+                let refs: Vec<Option<&[u8]>> = cols.iter().map(|c| c.as_deref()).collect();
+                for (p, page) in colgroup::build(&head, &skel, &refs, Some(&keep)).unwrap() {
+                    let at = (p as usize - 1) * ps;
+                    assert_eq!(&part[at..at + ps], &page[..], "seed {seed}: projected page {p} from a run");
+                }
+            }
+        }
         let wpath = dir.join(format!("{seed}-w.db"));
         let gpath = dir.join(format!("{seed}-g.db"));
         std::fs::write(&wpath, &whole).unwrap();

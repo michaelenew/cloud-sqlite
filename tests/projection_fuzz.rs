@@ -275,17 +275,23 @@ fn projected_pages_change_no_result() {
     let steps = env("PFUZZ_STEPS", 150);
     let mut projected = 0;
     let mut grouped = 0;
+    let mut in_runs = 0;
     let mut queries = 0;
     for seed in 0..seeds {
         let mut r = StdRng::seed_from_u64(seed);
         let small = r.random_bool(0.5);
+        // Small groups: tables of a few hundred rows get many, laid out in
+        // runs.
+        let group = [8 << 10, 32 << 10, 1 << 20][r.random_range(0..3)];
         let ma = Machine::new(common::mem(), |c| {
+            c.group_bytes = group;
             if small {
                 c.mem_cache_bytes = 256 << 10;
             }
         });
         let mb = Machine::new(common::mem(), |c| {
             c.project_columns = false;
+            c.group_bytes = group;
             if small {
                 c.mem_cache_bytes = 256 << 10;
             }
@@ -381,9 +387,11 @@ fn projected_pages_change_no_result() {
         }
         projected += stat(&a, "projected_pages");
         grouped += stat(&a, "grouped_pages");
+        in_runs += stat(&a, "run_pages");
         assert_eq!(stat(&b, "projected_pages"), 0);
     }
-    eprintln!("{queries} queries, {projected} projected pages, {grouped} pages written in column groups");
+    eprintln!("{queries} queries, {projected} projected pages, {grouped} pages written in column groups ({in_runs} in runs)");
     assert!(projected > 0);
     assert!(grouped > 0);
+    assert!(in_runs > 0, "no column group was laid out in a run");
 }

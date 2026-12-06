@@ -51,6 +51,16 @@ struct Job {
     pages: Vec<(Key, u32)>,
     /// For a column group: only these columns (see `groups`).
     keep: Option<Arc<[bool]>>,
+    /// For groups in runs: the groups, fetched together.
+    runs: Vec<format::Loc>,
+}
+
+/// At most this many groups of a run in one read-ahead job.
+const RUN_JOB_GROUPS: usize = 128;
+
+/// Whether `l` (a group in a run) can join a job for the groups `runs`.
+fn joins(runs: &[format::Loc], l: &format::Loc) -> bool {
+    runs.last().is_some_and(|r| r.obj == l.obj && l.off > r.off && l.off - r.off <= 1 << 20) && runs.len() < RUN_JOB_GROUPS
 }
 
 /// While the parts of the group at `loc` are being fetched for a projected
@@ -174,11 +184,23 @@ impl Database {
         let mut jobs: Vec<Job> = vec![];
         for (p, l) in locs {
             let k = Key::from(&l);
+            // A page in a run: with neighbouring groups of the run.
+            if l.obj.is_run() {
+                match jobs.last_mut() {
+                    Some(j) if j.obj == l.obj && j.runs.last().is_some_and(|r| r.off == l.off) => j.pages.push((k, p)),
+                    Some(j) if j.obj == l.obj && joins(&j.runs, &l) => {
+                        j.runs.push(l);
+                        j.pages.push((k, p));
+                    }
+                    _ => jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.span(), pages: vec![(k, p)], keep: None, runs: vec![l] }),
+                }
+                continue;
+            }
             // A page in a column group: its whole group, one job per group.
             if l.obj.is_group() {
                 match jobs.last_mut() {
                     Some(j) if j.obj == l.obj && j.start == l.off => j.pages.push((k, p)),
-                    _ => jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.span(), pages: vec![(k, p)], keep: None }),
+                    _ => jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.span(), pages: vec![(k, p)], keep: None, runs: vec![] }),
                 }
                 continue;
             }
@@ -187,7 +209,7 @@ impl Database {
                     j.end = l.off + l.len;
                     j.pages.push((k, p));
                 }
-                _ => jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.len, pages: vec![(k, p)], keep: None }),
+                _ => jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.len, pages: vec![(k, p)], keep: None, runs: vec![] }),
             }
         }
         let tx = self.fetcher.tx.lock().clone();
@@ -216,7 +238,7 @@ impl Database {
                 plain.push(p);
                 continue;
             }
-            if jobs.last().is_some_and(|j| j.obj == l.obj && j.start == l.off) || self.cache.touch(&Key::from(&l)) || self.has_projected(&l, keep) {
+            if jobs.last().is_some_and(|j| j.obj == l.obj && (j.start == l.off || j.runs.last().is_some_and(|r| r.off == l.off))) || self.cache.touch(&Key::from(&l)) || self.has_projected(&l, keep) {
                 continue;
             }
             let k = projecting_key(&l);
@@ -227,7 +249,13 @@ impl Database {
                 }
                 f.insert(k, Arc::new(Flight::default()));
             }
-            jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.span(), pages: vec![(k, p)], keep: Some(keep.clone()) });
+            match jobs.last_mut() {
+                Some(j) if l.obj.is_run() && j.obj == l.obj && joins(&j.runs, &l) => {
+                    j.runs.push(l);
+                    j.pages.push((k, p));
+                }
+                _ => jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.span(), pages: vec![(k, p)], keep: Some(keep.clone()), runs: if l.obj.is_run() { vec![l] } else { vec![] } }),
+            }
         }
         let n = jobs.len() + self.request(snap, &plain);
         let tx = self.fetcher.tx.lock().clone();
@@ -246,6 +274,27 @@ impl Database {
     }
 
     fn run_job(&self, job: Job) {
+        if job.obj.is_run() {
+            let mut built = vec![];
+            let r = match &job.keep {
+                Some(keep) => self.runs_projected(&job.runs, keep).map(|g| built = g),
+                None => self.runs_whole(&job.runs).map(|_| ()),
+            };
+            let got = match r {
+                Ok(_) => job.pages.len() as u64,
+                Err(e) => {
+                    log::debug!("read-ahead of a column run in {} failed: {e}", job.obj.key());
+                    0
+                }
+            };
+            for (k, _) in &job.pages {
+                self.fetcher.finish(k);
+            }
+            self.stats.prefetched_pages.fetch_add(got, Relaxed);
+            // The groups are ready; build their pages ahead of the reader.
+            self.prebuild(&job.runs, &built);
+            return;
+        }
         if job.obj.is_group() {
             let loc = format::Loc::in_group(job.obj.num(), job.start, job.end - job.start, 0);
             let r = match &job.keep {

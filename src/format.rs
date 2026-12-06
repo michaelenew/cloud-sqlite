@@ -60,8 +60,17 @@ impl ObjRef {
     pub fn group_part(id: u64) -> ObjRef {
         ObjRef((5 << KIND_SHIFT) | (id & NUM_MASK))
     }
+    /// A column group inside a run of groups in `seg/{id}` (see
+    /// `colgroup::lay_out_run`): its parts are not next to its head.
+    pub fn run(id: u64) -> ObjRef {
+        ObjRef((6 << KIND_SHIFT) | (id & NUM_MASK))
+    }
+    /// A column group, on its own or in a run.
     pub fn is_group(self) -> bool {
-        self.kind() == 4
+        matches!(self.kind(), 4 | 6)
+    }
+    pub fn is_run(self) -> bool {
+        self.kind() == 6
     }
     pub fn kind(self) -> u64 {
         self.0 >> KIND_SHIFT
@@ -73,7 +82,7 @@ impl ObjRef {
     pub fn key(self) -> String {
         match self.kind() {
             1 => log_key(self.num()),
-            2 | 4 | 5 => format!("seg/{:016x}", self.num()),
+            2 | 4 | 5 | 6 => format!("seg/{:016x}", self.num()),
             3 => format!("leaf/{:016x}", self.num()),
             _ => panic!("ObjRef {:#x} has no object", self.0),
         }
@@ -92,6 +101,8 @@ pub fn ckpt_key(r: CkptRef) -> String {
     format!("ckpt/{:020}-{:016x}", r.version, r.id)
 }
 
+const RUN_UNIT: u32 = 4096;
+
 /// Where one page's bytes are: `len` bytes at `off` inside `obj`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Loc {
@@ -108,10 +119,29 @@ impl Loc {
         assert!(bytes < 1 << 24);
         Loc { obj: ObjRef::group(id), off, len: ((slot as u32) << 24) | bytes }
     }
-    /// Bytes this page's object range covers: for a page in a column
-    /// group, the whole group.
+    /// Page `slot` of the group whose head is at `off` in a run in
+    /// `seg/{id}`. `own` are the group's own bytes (head and parts), `tail`
+    /// the bytes from its head to the run's end; both are kept in units of
+    /// 4 KiB, rounded up, so each must be under 16 MiB.
+    pub fn in_run(id: u64, off: u32, own: u32, tail: u32, slot: u8) -> Loc {
+        let units = |b: u32| b.div_ceil(RUN_UNIT);
+        assert!(units(own) < 1 << 12 && units(tail) < 1 << 12);
+        Loc { obj: ObjRef::run(id), off, len: ((slot as u32) << 24) | (units(tail) << 12) | units(own) }
+    }
+    /// Bytes of the object this page's range covers: for a page in a
+    /// column group, the whole group (in a run, the group's own bytes,
+    /// rounded up to 4 KiB, which are not all in one range).
     pub fn span(&self) -> u32 {
-        if self.obj.is_group() { self.len & 0x00ff_ffff } else { self.len }
+        match self.obj.kind() {
+            4 => self.len & 0x00ff_ffff,
+            6 => (self.len & 0xfff) * RUN_UNIT,
+            _ => self.len,
+        }
+    }
+    /// For a page in a run: bytes from its group's head to the end of the
+    /// run (rounded up to 4 KiB), where all the group's parts are.
+    pub fn tail(&self) -> u32 {
+        if self.obj.is_run() { ((self.len >> 12) & 0xfff) * RUN_UNIT } else { self.span() }
     }
     /// Index of the page in its column group (0 if not in one).
     pub fn slot(&self) -> u8 {
