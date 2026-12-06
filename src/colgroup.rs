@@ -339,8 +339,15 @@ fn bad() -> FormatError {
     FormatError::Corrupt("bad column group skeleton".into())
 }
 
+#[inline]
 fn varint_at(b: &[u8], at: usize) -> R<(u64, usize)> {
-    get_varint(b.get(at..).ok_or_else(bad)?).ok_or_else(bad)
+    // Most values (serial types, small lengths) fit in one byte.
+    match b.get(at) {
+        Some(&x) if x < 0x80 => return Ok((x as u64, 1)),
+        None => return Err(bad()),
+        _ => {}
+    }
+    get_varint(&b[at..]).ok_or_else(bad)
 }
 
 /// Find where each page of the group starts, walking the skeleton and the

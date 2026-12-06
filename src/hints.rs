@@ -462,6 +462,14 @@ fn projection(ops: &[Op], reads: &[(String, String, String)], tables: &HashMap<S
     let by_root: HashMap<u32, &TableInfo> = tables.values().map(|t| (t.root, t)).collect();
     let mut keep: HashMap<u32, Vec<bool>> = HashMap::new();
     let mut excluded: HashSet<u32> = HashSet::new();
+    // Projected pages never enter SQLite's page cache: a page SQLite comes
+    // back to is rebuilt each time. Tables read again and again within one
+    // statement get whole pages instead (see `repeated_reads`).
+    for c in repeated_reads(ops) {
+        if let Some(&root) = cursor.get(&c) {
+            excluded.insert(root);
+        }
+    }
     for o in ops {
         if o.opcode == "Column"
             && let Some(&root) = cursor.get(&o.p1)
@@ -507,6 +515,52 @@ fn projection(ops: &[Op], reads: &[(String, String, String)], tables: &HashMap<S
         return None;
     }
     Some(Projection { cookie, tables: keep.into_iter().map(|(r, k)| (r, k.into())).collect() })
+}
+
+/// Cursors (by number) that a program positions more than once, or may:
+/// sought by row id (a lookup per outer row, as in a join), positioned
+/// inside another cursor's loop (a scan repeated per outer row), or inside
+/// a subroutine (which may run once per row, as a correlated subquery).
+fn repeated_reads(ops: &[Op]) -> HashSet<i64> {
+    let positions = |op: &str| op == "Rewind" || op == "Last" || op.starts_with("Seek") || matches!(op, "NotExists" | "DeferredSeek");
+    let mut out = HashSet::new();
+    // Loops: a backward jump at `a` to `p2` repeats ops p2..=a. The jump
+    // at the end of every program back to its start (`Goto 0 1`, after
+    // `Init`) is not a loop.
+    let mut loops: Vec<(usize, usize, i64)> = vec![];
+    // Subroutine bodies: from a `Gosub` target to the `Return` on the same
+    // register.
+    let mut subs: Vec<(usize, i64)> = vec![];
+    for (a, o) in ops.iter().enumerate() {
+        match o.opcode.as_str() {
+            "Next" | "Prev" | "SorterNext" | "Goto" if o.p2 >= 0 && (o.p2 as usize) < a && !(o.opcode == "Goto" && o.p2 <= 1) => {
+                loops.push((o.p2 as usize, a, if o.opcode == "Goto" { -1 } else { o.p1 }));
+            }
+            "Gosub" if o.p2 >= 0 => subs.push((o.p2 as usize, o.p1)),
+            _ => {}
+        }
+    }
+    let mut sub_ranges: Vec<(usize, usize)> = vec![];
+    for (start, reg) in subs {
+        if let Some(end) = ops.iter().enumerate().skip(start).find(|(_, o)| o.opcode == "Return" && o.p1 == reg).map(|(i, _)| i) {
+            sub_ranges.push((start, end));
+        }
+    }
+    for (a, o) in ops.iter().enumerate() {
+        if !positions(&o.opcode) {
+            continue;
+        }
+        // DeferredSeek: P1 is the index cursor, P3 the table cursor whose
+        // row is fetched for each index entry.
+        let cur = if o.opcode == "DeferredSeek" { o.p3 } else { o.p1 };
+        let by_key = matches!(o.opcode.as_str(), "SeekRowid" | "NotExists" | "Seek" | "DeferredSeek");
+        let in_loop = loops.iter().any(|&(b, e, c)| b <= a && a <= e && c != cur);
+        let in_sub = sub_ranges.iter().any(|&(b, e)| b <= a && a <= e);
+        if by_key || in_loop || in_sub {
+            out.insert(cur);
+        }
+    }
+    out
 }
 
 /// The trees a program walks from one end to the other. A cursor counts

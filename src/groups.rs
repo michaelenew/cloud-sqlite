@@ -50,12 +50,19 @@ impl Projected {
 }
 
 type ProjKey = (u64, u32, Arc<[bool]>);
+type BuiltKey = (u64, u32, u32, Arc<[bool]>);
 
 #[derive(Default)]
 pub struct GroupState {
     projected: Mutex<Option<lru::LruCache<ProjKey, Arc<Projected>>>>,
     /// Bytes held by `projected`.
     projected_bytes: std::sync::atomic::AtomicUsize,
+    /// Projected pages already built, so a page read again (by the next
+    /// statement, or again by this one) is not rebuilt. Keyed by where the
+    /// page is stored, which never changes content, and the columns kept.
+    built: Mutex<Option<lru::LruCache<BuiltKey, Arc<[u8]>>>>,
+    built_bytes: std::sync::atomic::AtomicUsize,
+    built_skips: std::sync::atomic::AtomicUsize,
     /// Sizes seen in the last group read, to size the first read of the
     /// next: the head's length, and per column set, where its last part
     /// ended and how many bytes its parts took. Groups of one table are
@@ -67,6 +74,39 @@ pub struct GroupState {
 struct Hints {
     head: u32,
     want: HashMap<Arc<[bool]>, (u32, u32)>,
+}
+
+/// A leaf page as its header and cell pointers, then its cell content
+/// (from the content start to the end), dropping the zeros between. Only
+/// for pages whose unused middle is all zeros, as built pages are.
+fn compact(page: &[u8]) -> Option<Arc<[u8]>> {
+    let n = u16::from_be_bytes([*page.get(3)?, *page.get(4)?]) as usize;
+    let head = 8 + 2 * n;
+    let top = match u16::from_be_bytes([page[5], page[6]]) as usize {
+        0 => 65536,
+        t => t,
+    };
+    if head > top || top > page.len() || page[head..top].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(4 + head + page.len() - top);
+    out.extend_from_slice(&(head as u32).to_le_bytes());
+    out.extend_from_slice(&page[..head]);
+    out.extend_from_slice(&page[top..]);
+    Some(out.into())
+}
+
+/// The page `compact` made `c` from.
+fn expand(c: &[u8], page_size: usize) -> Option<Box<[u8]>> {
+    let head = u32::from_le_bytes(c.get(..4)?.try_into().ok()?) as usize;
+    let rest = c.get(4 + head..)?;
+    if head + rest.len() > page_size {
+        return None;
+    }
+    let mut p = vec![0u8; page_size].into_boxed_slice();
+    p[..head].copy_from_slice(&c[4..4 + head]);
+    p[page_size - rest.len()..].copy_from_slice(rest);
+    Some(p)
 }
 
 fn part_key(loc: &Loc, off: u32) -> Key {
@@ -178,6 +218,45 @@ impl Database {
             out.push((pgno, page));
         }
         Ok(out)
+    }
+
+    /// The page at `loc` projected to `keep`, if built before and still
+    /// kept.
+    pub fn built_page(&self, loc: &Loc, keep: &Arc<[bool]>, page_size: usize) -> Option<Box<[u8]>> {
+        let k: BuiltKey = (loc.obj.0, loc.off, loc.len, keep.clone());
+        let c = self.groups.built.lock().as_mut()?.get(&k).cloned()?;
+        expand(&c, page_size)
+    }
+
+    /// Keep a projected leaf page for `built_page`, within a quarter of the
+    /// cache's budget. Kept without the empty space in its middle.
+    pub fn keep_built(&self, loc: &Loc, keep: &Arc<[bool]>, page: &[u8]) {
+        let Some(page) = compact(page) else { return };
+        let k: BuiltKey = (loc.obj.0, loc.off, loc.len, keep.clone());
+        let limit = self.cache.budget() / 4;
+        let held = &self.groups.built_bytes;
+        let mut g = self.groups.built.lock();
+        let l = g.get_or_insert_with(|| lru::LruCache::unbounded());
+        let n = page.len();
+        // Full: admit only now and then. A scan larger than the store would
+        // otherwise evict each page just before it comes round again, and
+        // nothing would ever be found; this way most of what is kept stays.
+        if held.load(Relaxed) + n > limit {
+            let c = self.groups.built_skips.fetch_add(1, Relaxed);
+            if c % 16 != 0 {
+                return;
+            }
+        }
+        if let Some(old) = l.put(k, page) {
+            held.fetch_sub(old.len(), Relaxed);
+        }
+        held.fetch_add(n, Relaxed);
+        while held.load(Relaxed) > limit {
+            match l.pop_lru() {
+                Some((_, old)) => held.fetch_sub(old.len(), Relaxed),
+                None => break,
+            };
+        }
     }
 
     /// Whether the group at `loc` is ready for `keep`.

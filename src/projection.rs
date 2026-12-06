@@ -42,6 +42,7 @@ pub const TABLE_LEAF: u8 = 0x0d;
 
 /// Read an SQLite variable-length integer at `p`. Returns the value and its
 /// length in bytes.
+#[inline]
 pub fn get_varint(p: &[u8]) -> Option<(u64, usize)> {
     let mut v: u64 = 0;
     for i in 0..9 {
@@ -57,7 +58,12 @@ pub fn get_varint(p: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
+#[inline]
 pub fn put_varint(out: &mut Vec<u8>, v: u64) {
+    if v < 0x80 {
+        out.push(v as u8);
+        return;
+    }
     if v > 0x00ff_ffff_ffff_ffff {
         let mut b = [0u8; 9];
         b[8] = v as u8;

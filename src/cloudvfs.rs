@@ -515,6 +515,15 @@ impl FileImpl for MainFile {
             Ok(Some(l)) if l.obj.is_group() => self.db.advance(&mut self.reader.lock(), &snap, pgno, Some(&keep)),
             other => other,
         };
+        // Built before (pages are immutable where they are stored).
+        if let Ok(Some(loc)) = &located
+            && let Some(mut b) = self.db.built_page(loc, &keep, ps)
+        {
+            let ptr = b.as_mut_ptr();
+            self.db.stats.projected_pages.fetch_add(1, Relaxed);
+            self.proj.mapped.insert(ptr as usize, b);
+            return Ok(ptr);
+        }
         let projected = match located {
             Ok(Some(loc)) if loc.obj.is_group() => match self.db.peek(&snap, pgno) {
                 Some(full) => crate::projection::project_leaf(&full, usable, &keep),
@@ -546,6 +555,9 @@ impl FileImpl for MainFile {
         };
         match projected {
             Some(p) if p.len() == ps => {
+                if let Ok(Some(loc)) = &located {
+                    self.db.keep_built(loc, &keep, &p);
+                }
                 let mut b = p.into_boxed_slice();
                 let ptr = b.as_mut_ptr();
                 self.db.stats.projected_pages.fetch_add(1, Relaxed);

@@ -381,6 +381,12 @@ struct TreeIter {
 }
 
 impl TreeIter {
+    /// The leaf it will produce next, without moving.
+    fn peek_leaf(&self) -> Option<u32> {
+        let f = self.stack.iter().find(|f| f.level == 0)?;
+        usize::try_from(f.next).ok().and_then(|i| f.children.get(i)).copied()
+    }
+
     fn start(rev: bool, n: usize) -> isize {
         if rev { n as isize - 1 } else { 0 }
     }
@@ -636,7 +642,10 @@ impl Database {
                 s.keep = rd.keep.get(&h.root).cloned();
                 // A projected scan fetches a small part of each page: allow
                 // a wider window, and start at it.
-                if s.keep.is_some() {
+                // (Only where the table's leaves are in column groups: other
+                // pages are fetched whole even when projected.)
+                let grouped = s.iter.peek_leaf().is_some_and(|l| self.in_group(snap, l));
+                if s.keep.is_some() && grouped {
                     s.max = self.projected_window(max);
                     if !h.limited {
                         s.window = s.max;
@@ -723,8 +732,10 @@ impl Database {
         {
             let ps = snap.page_size.max(512) as usize;
             // Projected pages cost little each: start wider.
-            let first = if keep.is_some() { max / 8 } else { self.cfg.read_ahead_bytes / ps };
-            let max = if keep.is_some() { self.projected_window(max) } else { max };
+            // (Only where the table's leaves are in column groups.)
+            let grouped = keep.is_some() && self.in_group(snap, pgno);
+            let first = if grouped { max / 8 } else { self.cfg.read_ahead_bytes / ps };
+            let max = if grouped { self.projected_window(max) } else { max };
             let mut s = Stream::new(None, it, first.max(8), max);
             s.keep = keep.cloned();
             s.top_up(self, snap);

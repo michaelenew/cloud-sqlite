@@ -27,7 +27,7 @@
 //! databases after loading), PROJECT (0: whole pages only), FETCH_THREADS,
 //! PROXY_STATS (port of latency_proxy.go's totals endpoint: each result then
 //! carries net_requests and net_mib, what crossed the network in its last
-//! timed run).
+//! timed run), WARM_REPS (repeats of each warm query, default 3).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -294,7 +294,8 @@ fn reads(cx: &Ctx, open: &dyn Fn() -> Conn) {
         let first = c.f64(sql);
         emit(s, &format!("{name}_cold"), ms(t.elapsed()), &format!(",\"result\":{first:.2}"));
         let mut warm = vec![];
-        for _ in 0..3 {
+        // WARM_REPS: more repeats, e.g. to profile the warm path.
+        for _ in 0..env("WARM_REPS", "3").parse::<usize>().unwrap() {
             let t = start();
             let v = c.f64(sql);
             warm.push(ms(t.elapsed()));
