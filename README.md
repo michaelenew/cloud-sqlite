@@ -37,8 +37,8 @@ See [PLAN.md](PLAN.md) for the design reasoning.
    disk or to the bucket instead of growing in memory.
    **A query fetches only the columns it reads.** Merging stores the rows
    of each large table column by column, in groups of about 1 MB, and a
-   query that reads 1 column of a 256-column table fetches about 1/40 of
-   the table (3.4 MiB of 126 MiB) (see [Column-shaped reads](#column-shaped-reads)). SQLite still
+   query that reads 1 column of a 256-column table fetches about 1/30 of
+   the table (3.9 MiB of 127 MiB) (see [Column-shaped reads](#column-shaped-reads)). SQLite still
    sees ordinary pages; the file format inside SQLite is unchanged.
 5. **The writer keeps the bucket tidy.** Every so often it writes a
    checkpoint (a compact page map), merges small objects into large sorted
@@ -139,8 +139,9 @@ in two steps, with no settings and no change to your schema:
    0 of every group, column 1 of every group, and so on (like a Parquet
    row group). A scan of one column reads a run's directories in one
    request and that column for the whole run in another, rather than one
-   small request per group; a lookup still reads its group in one request
-   (from the group's directory to the end of the run).
+   small request per group. A lookup reads its group's whole run (at
+   most 2 MB, in pieces fetched at once) and keeps it, so nearby lookups
+   are free.
 2. **Reading.** Before a statement runs, the VFS works out which columns of
    which tables it can touch (from SQLite's authorizer and its compiled
    program). While that statement runs, it hands SQLite *projected* pages:
@@ -212,7 +213,7 @@ All figures are from the tests in this repository, run on one machine.
 | Scans stream quickly | `tests/perf.rs`: a cold full scan of a 139 MiB table at 144 MiB/s with 20 ms per request (6 MiB/s before parallel prefetch) |
 | Garbage collection never deletes what a reader still uses | `tests/gc.rs` (pinned, heartbeating, expired and starting-up readers), plus collection with zero retention inside the fuzz test. Deliberately broken collectors were each caught |
 | Merging turns many small objects into few large ones | `tests/merge.rs`: 162 objects holding a table became 1; a cold full scan went from 229 requests to 16. Two planted merge bugs were caught |
-| Queries fetch only the columns they read | `tests/projection_fuzz.rs`: random schemas (generated columns, `WITHOUT ROWID`, added columns, indexes, views, temporary tables and views shadowing main ones) and about 24 query shapes, interleaved with writes and merges, run against an identical database with projection off and the whole database compared after each step. Last run: 32,233 queries, 263,924 projected pages, no difference. Width benchmark: reading 1 column of a 256-column table fetched 3.4 MiB instead of 155 MiB (BENCHMARKS.md) |
+| Queries fetch only the columns they read | `tests/projection_fuzz.rs`: random schemas (generated columns, `WITHOUT ROWID`, added columns, indexes, views, temporary tables and views shadowing main ones) and about 24 query shapes, interleaved with writes and merges, run against an identical database with projection off and the whole database compared after each step. Last run: 40,548 queries, 313,485 projected pages (319,350 pages written in runs), no difference. Width benchmark: reading 1 column of a 256-column table fetched 3.9 MiB instead of 127 MiB (BENCHMARKS.md) |
 | WAL mode: readers never see a mix of versions | `tests/wal.rs`: readers racing commits and SQLite's own checkpoints (with a pause hook that widens the race window), local and remote writers alternating, big transactions that spill log frames, conflicts, garbage collection with WAL readers. Four planted protocol bugs were each caught |
 
 Comparison with stock SQLite and DuckDB, on local disk and on an S3 bucket:

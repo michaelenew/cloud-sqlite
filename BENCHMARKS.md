@@ -566,8 +566,9 @@ Raw rows: `bench/results/columns-wide.jsonl` and
 - **A gap found on the way:** with whole pages, the 256-column scan
   fetched 155 MiB from 126 MiB stored, so some groups were fetched twice
   (when SQLite catches up with read-ahead, it can fetch a group that a
-  background read is already fetching). Not yet fixed; projected scans
-  are not affected.
+  background read is already fetching). Fixed since (see
+  [Column runs](#column-runs-december-2026)): whole-page scans now fetch
+  the stored bytes once (127 MiB of 127 MiB).
 - **Merging takes time once** (2-8 s here, done by the writer in the
   background in normal use). Until a table has been merged, its pages are
   read whole, as before.
@@ -650,7 +651,7 @@ lowest possible time.
   rounds and 1.4 MiB against DuckDB's 85 MiB; a one-row insert is one
   round trip (25 ms), which DuckDB cannot do on a bucket at all.
 
-**What would close the gap** (not built; a design choice): store the
+**What would close the gap** (now built: see the next section): store the
 column blocks of many consecutive groups next to each other, column by
 column, so one range read returns a column for, say, 100,000 rows, as
 Parquet does. The file format SQLite sees would not change; only how
@@ -659,6 +660,84 @@ of requests instead of one per group, and a directory read up front would
 tell the reader where every group is, cutting the rounds.
 
 Raw rows: `bench/results/minio-battery.jsonl` and `minio-wide.jsonl`.
+
+## Column runs (December 2026)
+
+Built from the proposal above. When merging, neighbouring column groups of
+one table are now laid out together as a *run* of up to 2 MiB: first every
+group's directory, then column 0 of every group, then column 1 of every
+group, and so on. A scan reads all directories of a run in one request,
+then one column of the whole run in one more. SQLite still sees ordinary
+pages, there is still one copy of the data, and there is no new setting.
+Same machine, MinIO behind the 20 ms proxy, first runs (nothing cached).
+"Before" is the previous section (`minio-battery.jsonl`,
+`minio-wide.jsonl`); "after" is `minio-runs-battery.jsonl`,
+`minio-runs-wide.jsonl`.
+
+**Main battery (1M rows), columns only**
+
+| Query | Before | After | DuckDB, Parquet on S3 |
+|---|---|---|---|
+| GROUP BY | 846 ms, 230 req, 5.0 MiB | 666 ms, 31 req, 4.8 MiB | 79 ms, 11 req, 2.2 MiB |
+| Filter scan | 288 ms, 227 req, 6.5 MiB | 233 ms, 29 req, 6.3 MiB | 74 ms, 5 req, 1.4 MiB |
+| Join + GROUP BY | 1,146 ms, 214 req, 8.6 MiB | 1,023 ms, 45 req, 7.4 MiB | 148 ms, 22 req, 6.0 MiB |
+| Point lookup | 52 ms, 5 req, 0.5 MiB | 52 ms, 7 req, 1.5 MiB | 74 ms, 4 req, 0.7 MiB |
+
+**Width study (200,000 rows), sum of one column, columns only**
+
+| Columns | Before | After | DuckDB, Parquet on S3 |
+|---:|---|---|---|
+| 4 | 114 ms, 19 req, 1.3 MiB | 116 ms, 14 req, 1.4 MiB | 76 ms, 4 req |
+| 16 | 138 ms, 58 req, 1.5 MiB | 112 ms, 17 req, 1.4 MiB | 76 ms, 4 req |
+| 64 | 187 ms, 142 req, 1.9 MiB | 119 ms, 42 req, 1.6 MiB | 75 ms, 4 req |
+| 256 | 588 ms, 314 req, 4.1 MiB | 334 ms, 173 req, 3.9 MiB | 85 ms, 4 req |
+
+**Other first runs at 256 columns**
+
+| Query | Before | After |
+|---|---|---|
+| Filter on one column | 526 ms, 334 req | 337 ms, 176 req |
+| GROUP BY one column, sum another | 768 ms, 311 req | 374-376 ms, 177-179 req (see note) |
+| Whole row by key | 77 ms, 1.4 MiB | 83 ms, 4.3 MiB |
+| Sum of one column, whole pages | 1,883 ms, 143.6 MiB | 1,982 ms, 127.4 MiB |
+
+Note: in the recorded run the 256-column GROUP BY took 1,571 ms with the
+same requests and bytes as the reruns; two reruns of the whole 256-column
+study gave 374 and 376 ms (sum 324 ms both times). The recorded file keeps
+the slow run.
+
+**What this shows.**
+
+- **Requests fell 5-7x on the main battery** (230 → 31 for GROUP BY) and
+  2-3x on the width study; time fell 10-40% on scans, more on wide tables
+  (588 → 334 ms at 256 columns, 187 → 119 ms at 64).
+- **Narrow tables gain little**: at 4 columns the table is so small that
+  it was already a handful of requests.
+- **Wide tables still make about 175 requests.** A run is capped at 2 MiB
+  of stored data, so the 126 MiB, 256-column table has about 60 runs, and
+  each needs its directories and its column. The cap is the trade-off
+  below; a larger cap would cut these requests and make lookups dearer.
+- **The trade-off is in single-row reads.** A whole-row read now fetches
+  its group's whole run (at most 2 MiB, in 512 KiB pieces fetched at
+  once), so it moves more bytes: 4.3 MiB instead of 1.4 MiB at 256
+  columns, 1.5 instead of 0.5 MiB for the battery's point lookup. Time is
+  about the same (52 ms; 77 → 83 ms at 256 columns), because the pieces go
+  out together. The rest of the run stays in memory, so later lookups
+  nearby are free.
+- **Whole-page scans no longer fetch a group twice**: 127 MiB fetched for
+  127 MiB stored (was 144-155 MiB).
+- **DuckDB is still 3-4x faster on a cold scan.** Its scan is a fixed
+  three round trips whatever the width; ours is still several rounds of
+  smaller reads, and SQLite then walks every row on one thread. Warm
+  (cached) times are unchanged by this work: they are SQLite's own CPU.
+
+**Tests.** Unit and round-trip tests for the run layout and its page-map
+entries; the projection fuzz (`tests/projection_fuzz.rs`) now picks a
+random group size so tables of every size form runs (last run: 300 seeds,
+40,548 queries, 313,485 projected pages, 319,350 pages written in runs,
+no difference); the main fuzz (`tests/fuzz.rs`, crashes, injected faults,
+garbage collection) picks a random group size too (150 seeds, 3,636
+commits, 574 crashes, no difference).
 
 ## Recommendations for cloud-sqlite
 
