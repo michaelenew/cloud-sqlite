@@ -49,8 +49,17 @@ struct Cost {
 }
 
 /// Run `f` on a fresh machine (nothing cached) and report what it cost.
+/// Whole pages only: this measures read-ahead and layout, not projection.
 fn cold<T>(store: &Arc<MemStore>, f: impl FnOnce(&rusqlite::Connection) -> T) -> (T, Cost) {
-    let m = Machine::new(store.clone(), |c| c.refresh_interval = Duration::from_secs(60));
+    cold_with(store, false, f)
+}
+
+/// `cold`, with projected pages on or off.
+fn cold_with<T>(store: &Arc<MemStore>, project: bool, f: impl FnOnce(&rusqlite::Connection) -> T) -> (T, Cost) {
+    let m = Machine::new(store.clone(), |c| {
+        c.refresh_interval = Duration::from_secs(60);
+        c.project_columns = project;
+    });
     let c = m.open("p");
     // Opening reads the schema and warms the upper tree levels: not counted.
     c.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0)).unwrap();
@@ -139,7 +148,19 @@ fn cold_scan_costs() {
         c.query_row("SELECT (SELECT sum(a) FROM other) + (SELECT sum(a) FROM scattered)", [], |r| r.get::<_, i64>(0)).unwrap()
     });
     show("two tables, after relayout", &laid_two);
+    // With projected pages (the default): the leaves of `scattered` are now
+    // in column groups, and these scans read one column of four.
+    let (v, proj) = cold_with(&store, true, |c| c.query_row(&sum("scattered"), [], |r| r.get::<_, i64>(0)).unwrap());
+    assert_eq!(v, expect);
+    show("full scan, projected", &proj);
+    let (v, proj_range) = cold_with(&store, true, |c| c.query_row(&format!("SELECT sum(a) FROM scattered WHERE id > {}", n / 4), [], |r| r.get::<_, i64>(0)).unwrap());
+    assert_eq!(v, (n as i64 / 4 + 1..=n as i64).map(|x| x % 97).sum::<i64>());
+    show("range scan from a key, projected", &proj_range);
     eprintln!();
+    // Column `a` is a small part of each row.
+    assert!(proj.mib * 4.0 < laid.mib, "projected scan should fetch far less: {:.1} -> {:.1} MiB", laid.mib, proj.mib);
+    assert!(proj_range.mib * 4.0 < laid_range.mib, "projected range scan should fetch far less: {:.1} -> {:.1} MiB", laid_range.mib, proj_range.mib);
+    assert!(proj_range.hinted + proj_range.detected >= 1, "projected range scan started no read-ahead");
     assert!(laid.gets * 3 < scattered.gets, "relayout should cut requests: {} -> {}", scattered.gets, laid.gets);
     assert!(laid_range.ms <= range.ms, "a range scan must not get slower after relayout: {:.0} -> {:.0} ms", range.ms, laid_range.ms);
 

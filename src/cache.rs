@@ -24,8 +24,10 @@ pub struct Key {
 }
 
 impl From<&Loc> for Key {
+    /// Pages of a column group share its offset: their keys add their index
+    /// in it (groups are at least 256 bytes long, so keys never collide).
     fn from(l: &Loc) -> Key {
-        Key { obj: l.obj, off: l.off }
+        Key { obj: l.obj, off: l.off + l.slot() as u32 }
     }
 }
 

@@ -49,12 +49,29 @@ struct Job {
     end: u32,
     /// Pages wanted from this range: where each starts, and its number.
     pages: Vec<(Key, u32)>,
+    /// For a column group: only these columns (see `groups`).
+    keep: Option<Arc<[bool]>>,
+}
+
+/// While the parts of the group at `loc` are being fetched for a projected
+/// scan, this key is in flight.
+pub fn projecting_key(loc: &format::Loc) -> Key {
+    Key { obj: format::ObjRef::group_part(loc.obj.num()), off: loc.off + 1 }
 }
 
 #[derive(Default)]
 pub struct Fetcher {
     tx: Mutex<Option<mpsc::Sender<Job>>>,
     inflight: Mutex<HashMap<Key, Arc<Flight>>>,
+}
+
+/// A fetch claimed with `Fetcher::claim`: others wait for it until dropped.
+pub struct Claim<'a>(&'a Fetcher, Key);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.finish(&self.1);
+    }
 }
 
 impl Fetcher {
@@ -101,6 +118,17 @@ impl Fetcher {
         true
     }
 
+    /// Mark `k` as being fetched by the caller, unless someone already is.
+    /// Returns a guard that clears the mark, or `None`.
+    pub fn claim(&self, k: &Key) -> Option<Claim<'_>> {
+        let mut f = self.inflight.lock();
+        if f.contains_key(k) {
+            return None;
+        }
+        f.insert(*k, Arc::new(Flight::default()));
+        Some(Claim(self, *k))
+    }
+
     fn finish(&self, k: &Key) {
         if let Some(f) = self.inflight.lock().remove(k) {
             *f.done.lock() = true;
@@ -141,17 +169,25 @@ impl Database {
                 true
             });
         }
-        locs.sort_by_key(|(_, l)| (l.obj.0, l.off));
+        locs.sort_by_key(|(_, l)| (l.obj.0, l.off, l.slot()));
         let n = locs.len();
         let mut jobs: Vec<Job> = vec![];
         for (p, l) in locs {
             let k = Key::from(&l);
+            // A page in a column group: its whole group, one job per group.
+            if l.obj.is_group() {
+                match jobs.last_mut() {
+                    Some(j) if j.obj == l.obj && j.start == l.off => j.pages.push((k, p)),
+                    _ => jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.span(), pages: vec![(k, p)], keep: None }),
+                }
+                continue;
+            }
             match jobs.last_mut() {
                 Some(j) if j.obj == l.obj && l.off >= j.end && l.off - j.end <= GAP && l.off + l.len - j.start <= MAX_READ => {
                     j.end = l.off + l.len;
                     j.pages.push((k, p));
                 }
-                _ => jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.len, pages: vec![(k, p)] }),
+                _ => jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.len, pages: vec![(k, p)], keep: None }),
             }
         }
         let tx = self.fetcher.tx.lock().clone();
@@ -169,7 +205,66 @@ impl Database {
         n
     }
 
+    /// Like `request`, for a scan of a query that reads only the columns in
+    /// `keep`: pages in column groups get only those columns' parts.
+    pub fn request_parts(&self, snap: &Snapshot, pages: &[u32], keep: &Arc<[bool]>) -> usize {
+        let mut plain = vec![];
+        let mut jobs: Vec<Job> = vec![];
+        for &p in pages {
+            let Ok(Some(l)) = self.locate(snap, p) else { continue };
+            if !l.obj.is_group() {
+                plain.push(p);
+                continue;
+            }
+            if jobs.last().is_some_and(|j| j.obj == l.obj && j.start == l.off) || self.cache.touch(&Key::from(&l)) || self.has_projected(&l, keep) {
+                continue;
+            }
+            let k = projecting_key(&l);
+            {
+                let mut f = self.fetcher.inflight.lock();
+                if f.contains_key(&k) {
+                    continue;
+                }
+                f.insert(k, Arc::new(Flight::default()));
+            }
+            jobs.push(Job { obj: l.obj, start: l.off, end: l.off + l.span(), pages: vec![(k, p)], keep: Some(keep.clone()) });
+        }
+        let n = jobs.len() + self.request(snap, &plain);
+        let tx = self.fetcher.tx.lock().clone();
+        for j in jobs {
+            let failed = match &tx {
+                Some(tx) => tx.send(j).err().map(|e| e.0),
+                None => Some(j),
+            };
+            if let Some(j) = failed {
+                for (k, _) in &j.pages {
+                    self.fetcher.finish(k);
+                }
+            }
+        }
+        n
+    }
+
     fn run_job(&self, job: Job) {
+        if job.obj.is_group() {
+            let loc = format::Loc::in_group(job.obj.num(), job.start, job.end - job.start, 0);
+            let r = match &job.keep {
+                Some(keep) => self.group_projected(&loc, keep).map(|_| ()),
+                None => self.group_whole(&loc).map(|_| ()),
+            };
+            let got = match r {
+                Ok(_) => job.pages.len() as u64,
+                Err(e) => {
+                    log::debug!("read-ahead of a column group in {} failed: {e}", job.obj.key());
+                    0
+                }
+            };
+            for (k, _) in &job.pages {
+                self.fetcher.finish(k);
+            }
+            self.stats.prefetched_pages.fetch_add(got, Relaxed);
+            return;
+        }
         let wanted: HashMap<u32, u32> = job.pages.iter().map(|(k, p)| (k.off, *p)).collect();
         let mut got = 0u64;
         match self.store.get_range(&self.key(&job.obj.key()), job.start as u64, job.end as u64) {
@@ -303,6 +398,10 @@ impl TreeIter {
             let i = Self::start(rev, ch.len());
             let first = ch[i as usize];
             stack.push(Frame { children: ch, next: i, level: 0 });
+            // A page in a column group is a leaf: no need to fetch it.
+            if db.in_group(snap, first) {
+                break;
+            }
             let p = db.page_arc(snap, first).ok()??;
             if !btree::is_interior(first, &p) {
                 break;
@@ -375,6 +474,8 @@ pub struct ScanHint {
 
 struct Stream {
     root: Option<u32>,
+    /// The scan's query reads only these columns of the tree's rows.
+    keep: Option<Arc<[bool]>>,
     iter: TreeIter,
     /// Leaves requested and not yet read by SQLite, in scan order.
     ahead: VecDeque<u32>,
@@ -387,7 +488,7 @@ struct Stream {
 
 impl Stream {
     fn new(root: Option<u32>, iter: TreeIter, window: usize, max: usize) -> Stream {
-        Stream { root, iter, ahead: VecDeque::new(), set: HashSet::new(), window: window.min(max).max(1), max, consumed: 0, exhausted: false }
+        Stream { root, keep: None, iter, ahead: VecDeque::new(), set: HashSet::new(), window: window.min(max).max(1), max, consumed: 0, exhausted: false }
     }
 
     /// Keep `window` leaves requested ahead; refill in batches of at least
@@ -411,7 +512,10 @@ impl Stream {
                 }
             }
         }
-        db.request(snap, &new);
+        match &self.keep {
+            Some(k) => db.request_parts(snap, &new, k),
+            None => db.request(snap, &new),
+        };
     }
 
     /// SQLite read `p`. Returns whether this stream was expecting it.
@@ -450,6 +554,8 @@ pub struct Reader {
     reads: u64,
     /// Scans announced for the statement about to run.
     pending: Vec<ScanHint>,
+    /// Columns it reads, by tree root, if it gets projected pages.
+    keep: HashMap<u32, Arc<[bool]>>,
     version: Option<u64>,
 }
 
@@ -460,6 +566,12 @@ impl Reader {
     /// The statement about to run will scan these trees.
     pub fn hint(&mut self, h: &[ScanHint]) {
         self.pending = h.to_vec();
+    }
+
+    /// The statement about to run reads only these columns (by tree root),
+    /// or (empty) is not projected.
+    pub fn project(&mut self, keep: HashMap<u32, Arc<[bool]>>) {
+        self.keep = keep;
     }
 
     fn add(&mut self, s: Stream) {
@@ -479,18 +591,22 @@ impl Database {
 
     /// `read_page` for a connection: keeps its read-ahead going.
     pub fn read_page_with(&self, rd: &mut Reader, snap: &Arc<Snapshot>, pgno: u32, out: &mut [u8]) -> crate::engine::Result<()> {
+        let loc = if self.cfg.read_ahead { self.advance(rd, snap, pgno, None)? } else { self.locate(snap, pgno)? };
+        let Some(loc) = loc else {
+            out.fill(0);
+            return Ok(());
+        };
+        let p = self.fetch(&loc, pgno)?;
+        out.copy_from_slice(&p[..out.len()]);
+        Ok(())
+    }
+
+    /// SQLite is reading `pgno` (whole, or projected to the columns in
+    /// `projected`): move the connection's read-ahead along. Returns where
+    /// the page is.
+    pub fn advance(&self, rd: &mut Reader, snap: &Arc<Snapshot>, pgno: u32, projected: Option<&Arc<[bool]>>) -> crate::engine::Result<Option<crate::format::Loc>> {
         if !self.cfg.read_ahead {
-            return match self.locate(snap, pgno)? {
-                None => {
-                    out.fill(0);
-                    Ok(())
-                }
-                Some(loc) => {
-                    let p = self.fetch(&loc, pgno)?;
-                    out.copy_from_slice(&p[..out.len()]);
-                    Ok(())
-                }
-            };
+            return self.locate(snap, pgno);
         }
         rd.reads += 1;
         if rd.version != Some(snap.version) {
@@ -509,6 +625,12 @@ impl Database {
                 let ps = snap.page_size.max(512) as usize;
                 let first = if h.limited { (self.cfg.read_ahead_bytes / ps).max(8) } else { max / 8 };
                 let mut s = Stream::new(Some(h.root), it, first, max);
+                s.keep = rd.keep.get(&h.root).cloned();
+                // A projected scan fetches a small part of each page: start
+                // at the full window, since what it holds ahead is small.
+                if s.keep.is_some() && !h.limited {
+                    s.window = s.max;
+                }
                 s.top_up(self, snap);
                 self.stats.hinted_streams.fetch_add(1, Relaxed);
                 rd.add(s);
@@ -525,34 +647,39 @@ impl Database {
         let loc = self.locate(snap, pgno)?;
         let missing = loc.is_some_and(|l| {
             let k = Key::from(&l);
-            !self.cache.contains(&k) && !self.fetcher.in_flight(&k)
+            let here = self.cache.contains(&k) || self.fetcher.in_flight(&k);
+            // A projected page is never cached whole: it is here if its
+            // group's parts are ready or being fetched.
+            let parts_here = projected.is_some_and(|keep| l.obj.is_group() && (self.has_projected(&l, keep) || self.fetcher.in_flight(&projecting_key(&l))));
+            !here && !parts_here
         });
         if missing && let Some(i) = expected {
             // Requested (or found cached) earlier, but evicted before SQLite
             // got to it: the cache is under pressure. Request again what the
             // stream still has ahead.
             let ahead: Vec<u32> = rd.streams[i].ahead.iter().copied().collect();
-            self.request(snap, &ahead);
+            match rd.streams[i].keep.clone() {
+                Some(k) => self.request_parts(snap, &ahead, &k),
+                None => self.request(snap, &ahead),
+            };
         }
         rd.streams.retain(|s| !s.finished());
-        let Some(loc) = loc else {
-            out.fill(0);
-            return Ok(());
-        };
-        if missing && expected.is_none() {
-            self.on_leaf_miss(rd, snap, pgno, max);
+        if loc.is_some() && missing && expected.is_none() {
+            self.on_leaf_miss(rd, snap, pgno, max, projected);
         }
-        let p = self.fetch(&loc, pgno)?;
-        out.copy_from_slice(&p[..out.len()]);
-        Ok(())
+        Ok(loc)
     }
 
     /// A miss no stream expected. If it continues the previous miss in tree
     /// order, a scan is under way: start a stream after it.
-    fn on_leaf_miss(&self, rd: &mut Reader, snap: &Arc<Snapshot>, pgno: u32, max: usize) {
+    /// `keep`: the columns SQLite reads, if it gets projected pages.
+    fn on_leaf_miss(&self, rd: &mut Reader, snap: &Arc<Snapshot>, pgno: u32, max: usize, keep: Option<&Arc<[bool]>>) {
         let Some((par, ch, i)) = self.parent_of(snap, pgno) else {
-            // Nothing known about this page's place: guess by page number.
-            self.on_miss(snap, pgno);
+            // Nothing known about this page's place: guess by page number
+            // (not for projected pages, which a guess would fetch whole).
+            if keep.is_none() {
+                self.on_miss(snap, pgno);
+            }
             return;
         };
         let n = ch.len();
@@ -584,7 +711,10 @@ impl Database {
             && let Some(it) = TreeIter::after(self, snap, pgno, rev)
         {
             let ps = snap.page_size.max(512) as usize;
-            let mut s = Stream::new(None, it, (self.cfg.read_ahead_bytes / ps).max(8), max);
+            // Projected pages cost little each: start wider.
+            let first = if keep.is_some() { max / 8 } else { self.cfg.read_ahead_bytes / ps };
+            let mut s = Stream::new(None, it, first.max(8), max);
+            s.keep = keep.cloned();
             s.top_up(self, snap);
             self.stats.detected_streams.fetch_add(1, Relaxed);
             rd.add(s);

@@ -112,6 +112,13 @@ impl Conn {
         }
     }
     /// Read the whole row with key `id`; returns how many columns were not null.
+    /// Bytes and requests fetched from the bucket so far, for cloud databases.
+    fn fetched(&self) -> Option<(u64, u64, u64)> {
+        let Conn::Lite(c) = self else { return None };
+        let s: String = c.query_row("PRAGMA cloudsqlite_stats", [], |r| r.get(0)).ok()?;
+        let get = |k: &str| s.split(' ').find_map(|f| f.strip_prefix(k)?.strip_prefix('=')?.parse::<u64>().ok()).unwrap_or(0);
+        Some((get("get_bytes"), get("gets"), get("projected_pages")))
+    }
     fn row(&self, id: i64) -> usize {
         match self {
             Conn::Lite(c) => {
@@ -174,9 +181,15 @@ fn reads(cx: &Ctx, open: &dyn Fn() -> Conn) {
     let (s, w) = (&cx.system, cx.width);
     for (name, sql) in QUERIES {
         let c = open();
+        let before = c.fetched();
         let t = Instant::now();
         let first = c.f64(sql);
-        emit(s, w, &format!("{name}_first"), ms(t.elapsed()), &format!(",\"result\":{first:.2}"));
+        let el = ms(t.elapsed());
+        let extra = match (before, c.fetched()) {
+            (Some(a), Some(b)) => format!(",\"result\":{first:.2},\"mib_fetched\":{:.2},\"requests\":{},\"projected_pages\":{}", (b.0 - a.0) as f64 / 1048576.0, b.1 - a.1, b.2 - a.2),
+            _ => format!(",\"result\":{first:.2}"),
+        };
+        emit(s, w, &format!("{name}_first"), el, &extra);
         let mut again = vec![];
         for _ in 0..3 {
             let t = Instant::now();
@@ -284,7 +297,28 @@ fn main() {
         }
         "cloud-s3" => {
             let store = s3_store(&env("BUCKET", "csq"));
-            writes(&cx, &cloud_open(store.clone(), &n), false);
+            let c = cloud_open(store.clone(), &n);
+            writes(&cx, &c, false);
+            // Merge the loaded data into its long-term layout, as the
+            // background merge would; this is what lays big tables out in
+            // column groups.
+            let t = Instant::now();
+            c.batch("PRAGMA cloudsqlite_checkpoint");
+            // Each pass merges a bounded amount; the background merge would
+            // keep going, pass after pass, until nothing is left.
+            let mut passes = 0;
+            loop {
+                passes += 1;
+                let Conn::Lite(l) = &c else { unreachable!() };
+                let r: String = l.query_row("PRAGMA cloudsqlite_gc = 0", [], |r| r.get(0)).unwrap();
+                if r.contains("merged_objects=0 ") || passes >= 50 {
+                    break;
+                }
+            }
+            emit(&cx.system, width, "merge", ms(t.elapsed()), &format!(",\"passes\":{passes}"));
+            // Delete what the merges replaced, so the size below is what is live.
+            c.batch("PRAGMA cloudsqlite_gc = 0; PRAGMA cloudsqlite_gc = 0;");
+            drop(c);
             let bytes: u64 = store.list(&format!("wide-{}/wide/", std::process::id()), None).unwrap().iter().map(|m| m.size).sum();
             size_mib = bytes as f64 / 1048576.0;
             reads(&cx, &|| cloud_open(store.clone(), &n));

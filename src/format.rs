@@ -51,6 +51,18 @@ impl ObjRef {
     pub fn leaf(id: u64) -> ObjRef {
         ObjRef((3 << KIND_SHIFT) | (id & NUM_MASK))
     }
+    /// A column group inside `seg/{id}` (see `colgroup`): pages located in
+    /// it carry their index in the group.
+    pub fn group(id: u64) -> ObjRef {
+        ObjRef((4 << KIND_SHIFT) | (id & NUM_MASK))
+    }
+    /// Cache key space for the parts of column groups in `seg/{id}`.
+    pub fn group_part(id: u64) -> ObjRef {
+        ObjRef((5 << KIND_SHIFT) | (id & NUM_MASK))
+    }
+    pub fn is_group(self) -> bool {
+        self.kind() == 4
+    }
     pub fn kind(self) -> u64 {
         self.0 >> KIND_SHIFT
     }
@@ -61,7 +73,7 @@ impl ObjRef {
     pub fn key(self) -> String {
         match self.kind() {
             1 => log_key(self.num()),
-            2 => format!("seg/{:016x}", self.num()),
+            2 | 4 | 5 => format!("seg/{:016x}", self.num()),
             3 => format!("leaf/{:016x}", self.num()),
             _ => panic!("ObjRef {:#x} has no object", self.0),
         }
@@ -90,6 +102,21 @@ pub struct Loc {
 
 impl Loc {
     pub const ZERO: Loc = Loc { obj: ObjRef::ZERO, off: 0, len: 0 };
+    /// Page `slot` of the column group of `bytes` bytes at `off` in
+    /// `seg/{id}`.
+    pub fn in_group(id: u64, off: u32, bytes: u32, slot: u8) -> Loc {
+        assert!(bytes < 1 << 24);
+        Loc { obj: ObjRef::group(id), off, len: ((slot as u32) << 24) | bytes }
+    }
+    /// Bytes this page's object range covers: for a page in a column
+    /// group, the whole group.
+    pub fn span(&self) -> u32 {
+        if self.obj.is_group() { self.len & 0x00ff_ffff } else { self.len }
+    }
+    /// Index of the page in its column group (0 if not in one).
+    pub fn slot(&self) -> u8 {
+        if self.obj.is_group() { (self.len >> 24) as u8 } else { 0 }
+    }
     pub fn is_zero(&self) -> bool {
         self.obj == ObjRef::ZERO
     }
@@ -169,6 +196,14 @@ fn compress(page: &[u8], level: i32) -> Option<Vec<u8>> {
         }
         c.as_mut().unwrap().1.compress(page).ok()
     })
+}
+
+pub(crate) fn compress_with(b: &[u8], level: i32) -> Option<Vec<u8>> {
+    if level > 0 { compress(b, level) } else { None }
+}
+
+pub(crate) fn decompress_to(b: &[u8], cap: usize) -> std::io::Result<Vec<u8>> {
+    decompress(b, cap)
 }
 
 fn decompress(b: &[u8], cap: usize) -> std::io::Result<Vec<u8>> {

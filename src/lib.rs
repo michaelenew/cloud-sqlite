@@ -10,10 +10,13 @@
 pub mod btree;
 pub mod cache;
 pub mod cloudvfs;
+pub mod colgroup;
 pub mod engine;
 pub mod format;
+pub mod groups;
 pub mod hints;
 pub mod localdisk;
+pub mod projection;
 pub mod lock;
 pub mod pagemap;
 pub mod readahead;

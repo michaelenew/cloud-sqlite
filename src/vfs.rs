@@ -56,6 +56,16 @@ pub trait FileImpl: Send {
     fn sector_size(&self) -> c_int {
         4096
     }
+    /// Memory-mapped style read (`xFetch`): return a pointer to `amt` bytes
+    /// at `off` that stays valid until `unfetch` is called with it, or null
+    /// to make SQLite fall back to `read`.
+    fn fetch(&mut self, _off: u64, _amt: usize) -> Result<*mut u8, c_int> {
+        Ok(ptr::null_mut())
+    }
+    /// Release a pointer `fetch` returned. A null pointer releases nothing.
+    fn unfetch(&mut self, _off: u64, _p: *mut u8) -> c_int {
+        SQLITE_OK
+    }
     fn device_characteristics(&self) -> c_int {
         0
     }
@@ -95,7 +105,7 @@ struct AppData {
 }
 
 static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
-    iVersion: 2,
+    iVersion: 3,
     xClose: Some(x_close),
     xRead: Some(x_read),
     xWrite: Some(x_write),
@@ -112,8 +122,8 @@ static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xShmLock: Some(x_shm_lock),
     xShmBarrier: Some(x_shm_barrier),
     xShmUnmap: Some(x_shm_unmap),
-    xFetch: None,
-    xUnfetch: None,
+    xFetch: Some(x_fetch),
+    xUnfetch: Some(x_unfetch),
 };
 
 /// Register a VFS under `name`. The registration lives for the rest of the
@@ -464,4 +474,21 @@ unsafe extern "C" fn x_shm_barrier(_f: *mut ffi::sqlite3_file) {
 
 unsafe extern "C" fn x_shm_unmap(f: *mut ffi::sqlite3_file, delete: c_int) -> c_int {
     guard(|| unsafe { file(f).shm_unmap(delete != 0) })
+}
+
+unsafe extern "C" fn x_fetch(f: *mut ffi::sqlite3_file, off: i64, amt: c_int, out: *mut *mut c_void) -> c_int {
+    guard(|| unsafe {
+        *out = ptr::null_mut();
+        match file(f).fetch(off as u64, amt as usize) {
+            Ok(p) => {
+                *out = p as *mut c_void;
+                SQLITE_OK
+            }
+            Err(rc) => rc,
+        }
+    })
+}
+
+unsafe extern "C" fn x_unfetch(f: *mut ffi::sqlite3_file, off: i64, p: *mut c_void) -> c_int {
+    guard(|| unsafe { file(f).unfetch(off as u64, p as *mut u8) })
 }

@@ -22,5 +22,5 @@ default = []
 s3 = ["dep:object_store", "dep:tokio", "dep:futures"]
 
 [dev-dependencies]
-rusqlite = { version = "0.43", features = ["bundled", "load_extension"] }
+rusqlite = { version = "0.43", features = ["bundled", "load_extension", "functions"] }
 env_logger = "0.11"

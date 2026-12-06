@@ -279,7 +279,7 @@ page differences, database branching.
 |---|---|
 | 0. Spike | Done (`examples/spike.rs`). Commit point is SQLite's `COMMIT_PHASETWO` file control. SQLite's own test suite was not run; a differential fuzz test against stock SQLite stands in for it. |
 | 1. Simple, like SQLite | Done. Exit tests pass: a 2 GB database with 10 MiB of budgets (see README for figures), crash injection loses no acknowledged commit, a second writer is always rejected. |
-| 2. Speed | Mostly done: upper tree levels fetched in parallel on open (cold lookup in at most two round trips, measured), neighbour read-ahead kept compressed until used, parallel scan prefetch, early upload of large writes, temporary files overflowing to the bucket, garbage collection, merging of small log objects (done by the writer, see below), tree-order read-ahead driven by query plans and by the pattern of page requests, and table-aware layout of merged objects. Comparison numbers against stock SQLite, DuckDB and Stanchion are in BENCHMARKS.md. |
+| 2. Speed | Mostly done: upper tree levels fetched in parallel on open (cold lookup in at most two round trips, measured), neighbour read-ahead kept compressed until used, parallel scan prefetch, early upload of large writes, temporary files overflowing to the bucket, garbage collection, merging of small log objects (done by the writer, see below), tree-order read-ahead driven by query plans and by the pattern of page requests, table-aware layout of merged objects, and column-shaped reads (column groups plus projected pages). Comparison numbers against stock SQLite, DuckDB and Stanchion are in BENCHMARKS.md. |
 | 3. Hardening | Done in-process: the fuzz test injects crashes, failed and ambiguous requests and garbage collection, and compares every result with stock SQLite. Tested against an S3 emulator, not yet against real S3. |
 | 4. Parallel reads | Not started. |
 
@@ -313,6 +313,18 @@ Deviations from the text above:
   A scan keeps a growing window of leaves in flight on background threads.
   Merging orders pages by tree, and regroups any large tree whose leaves
   are scattered across objects.
+- **Column-shaped reads** (`src/colgroup.rs`, `src/groups.rs`,
+  `src/projection.rs`). Merging stores the leaves of each table with at
+  least 8 leaf pages as column groups: up to 256 pages (about 1 MiB) of one
+  table as a skeleton of row ids plus one compressed block per column,
+  from which exact pages can be rebuilt. While a read-only query runs, the
+  VFS hands SQLite projected pages through `xFetch` (SQLite's memory-map
+  interface, whose pages bypass its page cache): leaf pages with every
+  column the query does not read set to NULL, built from the skeleton and
+  the needed column blocks only. A query reading 1 column of 256 fetches
+  about 1/60 of the table. Projection is used only under strict conditions
+  (listed in the README); otherwise whole pages are served as before. This
+  changes the bucket format (two new object-reference kinds), not SQLite's.
 - **WAL mode** is supported (`src/wal.rs`). Commits still go to the bucket
   before SQLite reports them; the `-wal` file and shared memory only
   coordinate connections inside one process, so local readers never block

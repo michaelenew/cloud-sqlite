@@ -61,6 +61,9 @@ pub struct Config {
     /// Read ahead of scans (`readahead`, `hints`). Off: fetch only what
     /// SQLite asks for (plus `read_ahead_bytes` around each miss).
     pub read_ahead: bool,
+    /// Give read-only queries table pages holding only the columns they
+    /// read (`projection`). On by default; off is for testing.
+    pub project_columns: bool,
     pub commit_retries: u32,
     /// On open, fetch the page map and every b-tree interior page in the
     /// background, so cold lookups cost about one round trip.
@@ -123,6 +126,7 @@ impl Config {
             upload_threads: 8,
             fetch_threads: 16,
             read_ahead: true,
+            project_columns: true,
             commit_retries: 3,
             warm_on_open: true,
             gc_retention: Duration::ZERO,
@@ -231,6 +235,10 @@ pub struct DbStats {
     pub page_fetches: AtomicU64,
     /// Pages brought in by read-ahead.
     pub prefetched_pages: AtomicU64,
+    /// Pages handed to SQLite with only the columns a query reads.
+    pub projected_pages: AtomicU64,
+    /// Pages written into column groups by merges.
+    pub grouped_pages: AtomicU64,
     /// Read-ahead streams started because a statement's plan scans a tree.
     pub hinted_streams: AtomicU64,
     /// Read-ahead streams started because misses followed tree order.
@@ -281,6 +289,8 @@ pub struct Database {
     pub fetcher: crate::readahead::Fetcher,
     /// Which interior page lists which page (hints, see `readahead`).
     pub parents: Mutex<crate::readahead::Parents>,
+    /// Column groups ready to hand out projected pages (see `groups`).
+    pub groups: crate::groups::GroupState,
     me: std::sync::Weak<Database>,
     gc_running: std::sync::atomic::AtomicBool,
     /// Random id of this machine's readers-tracker record.
@@ -295,6 +305,9 @@ pub struct Pinned {
     pub snap: Arc<Snapshot>,
     _guard: crate::tracker::PinGuard,
 }
+
+/// Tables with at least this many leaf pages are stored in column groups.
+const GROUP_MIN_LEAVES: usize = 8;
 
 pub(crate) fn page_is_hot(pgno: u32, p: &[u8]) -> bool {
     let i = if pgno == 1 { 100 } else { 0 };
@@ -387,6 +400,7 @@ impl Database {
             scan: Mutex::new((0, 0)),
             fetcher: Default::default(),
             parents: Default::default(),
+            groups: Default::default(),
             me: me.clone(),
             gc_running: Default::default(),
             machine_id: rand::random(),
@@ -725,6 +739,19 @@ impl Database {
         {
             return Ok(p);
         }
+        // Others missing it meanwhile wait for this fetch.
+        let _claim = self.fetcher.claim(&k);
+        if loc.obj.is_group() {
+            let slot = loc.slot() as usize;
+            let pages = self.group_whole(loc)?;
+            return match pages.into_iter().nth(slot) {
+                Some((p, page)) if p == pgno => {
+                    self.note_page(k, pgno, &page);
+                    Ok(page)
+                }
+                _ => Err(format::FormatError::Corrupt(format!("expected page {pgno} at {:?} in its group", loc)).into()),
+            };
+        }
         self.stats.page_fetches.fetch_add(1, Relaxed);
         let want = (loc.len as usize).max(self.cfg.read_ahead_bytes) as u64;
         let b = self.store.get_range(&self.key(&loc.obj.key()), loc.off as u64, loc.off as u64 + want)?;
@@ -817,6 +844,9 @@ impl Database {
         let mut fetched = 0;
         while !level.is_empty() && bytes < limit {
             let mut below: Vec<Vec<u32>> = vec![];
+            // Neighbours in one read, rather than one read each that would
+            // fetch the same neighbourhood many times over.
+            self.prefetch_pages(snap, level.iter().copied(), false)?;
             for (p, d) in par_map(level, t, |p| (p, self.page_arc(snap, p))) {
                 let Some(d) = d? else { continue };
                 fetched += 1;
@@ -827,9 +857,10 @@ impl Database {
             }
             // All children of a page sit at the same depth: if the first
             // one is a leaf, they all are, and the walk stops there.
+            // (A page in a column group is always a leaf: no need to fetch it.)
             let firsts: Vec<u32> = below.iter().map(|c| c[0]).collect();
             let mut next = vec![];
-            for ((p, d), ch) in par_map(firsts, t, |p| (p, self.page_arc(snap, p))).into_iter().zip(below) {
+            for ((p, d), ch) in par_map(firsts, t, |p| (p, if self.in_group(snap, p) { Ok(None) } else { self.page_arc(snap, p) })).into_iter().zip(below) {
                 if let Some(d) = d?
                     && crate::btree::is_interior(p, &d)
                 {
@@ -839,6 +870,12 @@ impl Database {
             level = next;
         }
         Ok(fetched)
+    }
+
+    /// Whether page `pgno` of `snap` is stored in a column group, which
+    /// makes it a table leaf, known without fetching it.
+    pub fn in_group(&self, snap: &Snapshot, pgno: u32) -> bool {
+        matches!(self.locate(snap, pgno), Ok(Some(l)) if l.obj.is_group())
     }
 
     /// Copy page `pgno` of `snap` into `out` (zeros if absent).
@@ -883,16 +920,36 @@ impl Database {
     /// neighbours stored next to each other into one range read each, and
     /// running the reads in parallel.
     pub fn prefetch(&self, snap: &Snapshot, from: u32, n: u32) -> Result<usize> {
+        let end = from.saturating_add(n).min(snap.db_pages + 1);
+        self.prefetch_pages(snap, from..end, true)
+    }
+
+    /// Fetch `pages` of `snap` not cached, as `prefetch` does; pages in
+    /// column groups only if `groups`.
+    fn prefetch_pages(&self, snap: &Snapshot, pages: impl IntoIterator<Item = u32>, with_groups: bool) -> Result<usize> {
         const GAP: u32 = 32 << 10;
         const MAX_READ: u32 = 1 << 20;
-        let end = from.saturating_add(n).min(snap.db_pages + 1);
         let mut locs: Vec<(u32, Loc)> = vec![];
-        for p in from..end {
+        let mut groups: Vec<Loc> = vec![];
+        for p in pages {
             if let Some(l) = self.locate(snap, p)?
                 && self.cache.get(&Key::from(&l)).is_none()
             {
-                locs.push((p, l));
+                if l.obj.is_group() {
+                    if !with_groups {
+                        continue;
+                    }
+                    if !groups.iter().any(|g| g.obj == l.obj && g.off == l.off) {
+                        groups.push(l);
+                    }
+                } else {
+                    locs.push((p, l));
+                }
             }
+        }
+        let mut in_groups = 0;
+        for r in par_map(groups, self.cfg.upload_threads, |g| self.group_whole(&g)) {
+            in_groups += r?.len();
         }
         locs.sort_by_key(|(_, l)| (l.obj.0, l.off));
         // Runs: (object, start offset, end offset).
@@ -926,7 +983,7 @@ impl Database {
             }
             Ok(k)
         });
-        let mut total = 0;
+        let mut total = in_groups;
         for g in got {
             total += g?;
         }
@@ -1385,10 +1442,13 @@ impl Database {
     /// pages come just before the leaves they list. Reads interior pages
     /// only (and the first leaf under each bottom interior page is never
     /// read: all children of a page are at the same depth).
-    pub fn tree_order(&self, snap: &Snapshot) -> Result<(Vec<u32>, Vec<Vec<u32>>)> {
+    /// Each page's position in tree order, each tree's leaves in key order,
+    /// and for each tree whether it is a table (rowid) tree.
+    pub fn tree_order(&self, snap: &Snapshot) -> Result<(Vec<u32>, Vec<Vec<u32>>, Vec<bool>)> {
         let mut rank = vec![u32::MAX; snap.db_pages as usize + 1];
         let mut trees: Vec<Vec<u32>> = vec![];
-        let Some(p1) = self.page_arc(snap, 1)? else { return Ok((rank, trees)) };
+        let mut tables: Vec<bool> = vec![];
+        let Some(p1) = self.page_arc(snap, 1)? else { return Ok((rank, trees, tables)) };
         let usable = crate::btree::usable_size(&p1);
         // Roots: the schema tree (page 1) lists the others.
         let mut roots = vec![1u32];
@@ -1421,7 +1481,11 @@ impl Database {
             // (page, its children, whether those children are leaves)
             let mut stack: Vec<(Vec<u32>, usize, bool)> = vec![];
             put(root, &mut rank);
-            if let Some(d) = self.page_arc(snap, root)?
+            let root_page = self.page_arc(snap, root)?;
+            tables.push(root_page.as_ref().is_some_and(|d| {
+                matches!(crate::btree::page_type(root, d), crate::btree::INTERIOR_TABLE | crate::btree::LEAF_TABLE)
+            }));
+            if let Some(d) = root_page
                 && let Some(ch) = crate::btree::children(root, &d)
             {
                 let leafy = match self.page_arc(snap, ch[0])? {
@@ -1454,7 +1518,7 @@ impl Database {
             }
             trees.push(leaves);
         }
-        Ok((rank, trees))
+        Ok((rank, trees, tables))
     }
 
     /// Copy live pages into large objects laid out in tree order (each
@@ -1484,7 +1548,15 @@ impl Database {
         }
         // The checkpoint alone (no log entries on top): its trees.
         let base = Snapshot { version: root.r.version, page_size: root.page_size, db_pages: root.db_pages, ckpt: Some(root.clone()), delta: Default::default(), chain: 0 };
-        let (rank, trees) = self.tree_order(&base)?;
+        let (rank, trees, tables) = self.tree_order(&base)?;
+        // Leaves of large tables are stored in column groups (`colgroup`):
+        // page -> its tree, for those.
+        let mut grouped_tree: HashMap<u32, usize> = HashMap::new();
+        for (i, t) in trees.iter().enumerate() {
+            if tables[i] && t.len() >= GROUP_MIN_LEAVES {
+                grouped_tree.extend(t.iter().map(|&p| (p, i)));
+            }
+        }
         // Trees a scan would read in many small pieces: fewer than 3 in 4
         // of their consecutive leaves are stored one after the other.
         let mut disordered: std::collections::HashSet<ObjRef> = Default::default();
@@ -1496,21 +1568,37 @@ impl Database {
                 .windows(2)
                 .filter(|w| {
                     let (a, b) = (loc_of[w[0] as usize], loc_of[w[1] as usize]);
-                    a.obj == b.obj && b.off >= a.off + a.len && b.off - (a.off + a.len) <= 64 << 10
+                    a.obj == b.obj && (b.off == a.off && a.obj.is_group() || b.off >= a.off + a.span() && b.off - (a.off + a.span()) <= 64 << 10)
                 })
                 .count();
             if adjacent * 4 < (t.len() - 1) * 3 {
                 disordered.extend(t.iter().map(|p| loc_of[*p as usize]).filter(|l| !l.is_zero()).map(|l| l.obj));
             }
         }
+        // Objects holding leaves of large tables not yet in column groups.
+        for (&p, _) in &grouped_tree {
+            let l = loc_of[p as usize];
+            if !l.is_zero() && !l.obj.is_group() {
+                disordered.insert(l.obj);
+            }
+        }
+        // Pages of one object, whatever kind of reference (pages and column
+        // groups) points into it.
+        let mut by_key: HashMap<String, Vec<(u32, Loc)>> = HashMap::new();
+        for (obj, pages) in by_obj {
+            by_key.entry(obj.key()).or_default().extend(pages);
+        }
+        let by_obj: Vec<(ObjRef, Vec<(u32, Loc)>)> = by_key.into_values().map(|v| (v[0].1.obj, v)).collect();
+        let disordered: std::collections::HashSet<String> = disordered.into_iter().map(|o| o.key()).collect();
         let mut cands: Vec<(u64, ObjRef, Vec<(u32, Loc)>)> = vec![];
         let mut small = 0;
         for (obj, pages) in by_obj {
             let Some(size) = sizes.get(&self.key(&obj.key())).copied() else { continue };
-            let live: u64 = pages.iter().map(|(_, l)| l.len as u64).sum();
+            let mut seen_groups = std::collections::HashSet::new();
+            let live: u64 = pages.iter().filter(|(_, l)| !l.obj.is_group() || seen_groups.insert(l.off)).map(|(_, l)| l.span() as u64).sum();
             let small_or_dead = size < self.cfg.merge_below_bytes || live * 2 < size;
             small += small_or_dead as usize;
-            if small_or_dead || disordered.contains(&obj) {
+            if small_or_dead || disordered.contains(&obj.key()) {
                 cands.push((size, obj, pages));
             }
         }
@@ -1521,7 +1609,8 @@ impl Database {
         let mut budget = self.cfg.merge_budget_bytes;
         let mut chosen = vec![];
         for (_, obj, pages) in cands {
-            let live: u64 = pages.iter().map(|(_, l)| l.len as u64).sum();
+            let mut seen_groups = std::collections::HashSet::new();
+            let live: u64 = pages.iter().filter(|(_, l)| !l.obj.is_group() || seen_groups.insert(l.off)).map(|(_, l)| l.span() as u64).sum();
             if live > budget && !chosen.is_empty() {
                 break;
             }
@@ -1530,58 +1619,162 @@ impl Database {
         }
         let n_objects = chosen.len() as u64;
         // Fetch the page blobs as stored (no re-compression), one range read
-        // per stretch of neighbouring pages.
+        // per stretch of neighbouring pages; pages in column groups by
+        // reading their groups whole.
         const GAP: u32 = 64 << 10;
         let mut reads: Vec<(ObjRef, u32, u32, Vec<(u32, Loc)>)> = vec![];
-        for (obj, mut pages) in chosen {
-            pages.sort_by_key(|(_, l)| l.off);
+        let mut group_reads: Vec<(Loc, Vec<u32>)> = vec![];
+        for (_, mut pages) in chosen {
+            pages.sort_by_key(|(_, l)| (l.obj.kind(), l.off, l.slot()));
             for (p, l) in pages {
+                if l.obj.is_group() {
+                    match group_reads.last_mut() {
+                        Some((g, ps)) if g.obj == l.obj && g.off == l.off => ps.push(p),
+                        _ => group_reads.push((l, vec![p])),
+                    }
+                    continue;
+                }
                 match reads.last_mut() {
-                    Some((o, _, e, ps)) if *o == obj && l.off >= *e && l.off - *e <= GAP => {
+                    Some((o, _, e, ps)) if *o == l.obj && l.off >= *e && l.off - *e <= GAP => {
                         *e = l.off + l.len;
                         ps.push((p, l));
                     }
-                    _ => reads.push((obj, l.off, l.off + l.len, vec![(p, l)])),
+                    _ => reads.push((l.obj, l.off, l.off + l.len, vec![(p, l)])),
                 }
             }
         }
-        let fetched = par_map(reads, self.cfg.upload_threads, |(obj, s, e, ps)| -> Result<Vec<(u32, Vec<u8>)>> {
+        // (page, stored blob if it has one, page content)
+        type Got = Vec<(u32, Option<Vec<u8>>, Vec<u8>)>;
+        let fetched = par_map(reads, self.cfg.upload_threads, |(obj, s, e, ps)| -> Result<Got> {
             let b = self.store.get_range(&self.key(&obj.key()), s as u64, e as u64)?;
             let mut out = vec![];
             for (p, l) in ps {
                 let blob = b.get((l.off - s) as usize..(l.off - s + l.len) as usize).ok_or_else(|| format::FormatError::Corrupt("short read while merging".into()))?;
-                let (got, _, _) = format::decode_page(blob)?; // also checks the checksum
+                let (got, page, _) = format::decode_page(blob)?; // also checks the checksum
                 if got != p {
                     return Err(format::FormatError::Corrupt(format!("merge: expected page {p}, found {got}")).into());
                 }
-                out.push((p, blob.to_vec()));
+                out.push((p, Some(blob.to_vec()), page));
             }
             Ok(out)
         });
-        let mut blobs: Vec<(u32, Vec<u8>)> = vec![];
-        for f in fetched {
-            blobs.extend(f?);
+        let fetched_groups = par_map(group_reads, self.cfg.upload_threads, |(l, ps)| -> Result<Got> {
+            let b = self.store.get_range(&self.key(&l.obj.key()), l.off as u64, (l.off + l.span()) as u64)?;
+            let all: HashMap<u32, Vec<u8>> = crate::colgroup::decode_all(&b)?.into_iter().collect();
+            ps.into_iter()
+                .map(|p| match all.get(&p) {
+                    Some(page) => Ok((p, None, page.clone())),
+                    None => Err(format::FormatError::Corrupt(format!("merge: page {p} missing from its column group")).into()),
+                })
+                .collect()
+        });
+        let mut pages: Got = vec![];
+        for f in fetched.into_iter().chain(fetched_groups) {
+            pages.extend(f?);
         }
         // Tree order; pages in no tree (overflow, free) after, by number.
-        blobs.sort_by_key(|b| (rank.get(b.0 as usize).copied().unwrap_or(u32::MAX), b.0));
+        pages.sort_by_key(|b| (rank.get(b.0 as usize).copied().unwrap_or(u32::MAX), b.0));
+        let usable = self.page_arc(&base, 1)?.map(|p1| crate::btree::usable_size(&p1)).unwrap_or(0);
+        let level = self.cfg.compression_level;
+        // Items to store: single pages (as stored, or encoded now) and
+        // column groups (runs of neighbouring leaves of one large table).
+        enum Item {
+            Page(u32, Vec<u8>),
+            Group(Vec<u32>, Vec<u8>),
+        }
+        let mut items: Vec<Item> = vec![];
+        let mut run: Vec<(u32, Vec<u8>)> = vec![];
+        let mut run_tree = usize::MAX;
+        let mut run_bytes = 0usize;
+        let flush = |run: &mut Vec<(u32, Vec<u8>)>, items: &mut Vec<Item>| {
+            if run.is_empty() {
+                return;
+            }
+            let refs: Vec<(u32, &[u8])> = run.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+            match crate::colgroup::encode(&refs, usable, level) {
+                Some((mut g, _)) => {
+                    // Keys of pages in a group are its offset plus their
+                    // index: groups must be at least 256 bytes apart.
+                    g.resize(g.len().max(crate::colgroup::MAX_PAGES), 0);
+                    items.push(Item::Group(run.iter().map(|(p, _)| *p).collect(), g));
+                }
+                None => {
+                    for (p, page) in run.iter() {
+                        let mut b = vec![];
+                        format::encode_page(*p, page, level, &mut b);
+                        items.push(Item::Page(*p, b));
+                    }
+                }
+            }
+            run.clear();
+        };
+        for (p, blob, page) in pages {
+            let tree = grouped_tree.get(&p).copied();
+            let leaf = page.first() == Some(&crate::btree::LEAF_TABLE) && p > 1;
+            match tree {
+                Some(t) if leaf && usable > 0 => {
+                    if t != run_tree || run.len() >= crate::colgroup::MAX_PAGES || run_bytes + page.len() > crate::colgroup::TARGET_BYTES {
+                        flush(&mut run, &mut items);
+                        run_bytes = 0;
+                    }
+                    run_tree = t;
+                    run_bytes += page.len();
+                    run.push((p, page));
+                }
+                _ => {
+                    flush(&mut run, &mut items);
+                    run_bytes = 0;
+                    run_tree = usize::MAX;
+                    let b = blob.unwrap_or_else(|| {
+                        let mut b = vec![];
+                        format::encode_page(p, &page, level, &mut b);
+                        b
+                    });
+                    items.push(Item::Page(p, b));
+                }
+            }
+        }
+        flush(&mut run, &mut items);
+        // Single pages first, then groups: the interior pages of a tree then
+        // sit together, and reading one with its neighbours brings the
+        // others rather than the start of a group.
+        let (mut items, groups): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|it| matches!(it, Item::Page(..)));
+        items.extend(groups);
         // Pack into large objects.
-        let mut groups: Vec<Vec<(u32, Vec<u8>)>> = vec![];
+        let mut objects: Vec<Vec<Item>> = vec![];
         let mut cur_len = 0usize;
-        for b in blobs {
-            if groups.is_empty() || cur_len + b.1.len() > self.cfg.segment_bytes {
-                groups.push(vec![]);
+        for it in items {
+            let n = match &it {
+                Item::Page(_, b) | Item::Group(_, b) => b.len(),
+            };
+            if objects.is_empty() || cur_len + n > self.cfg.segment_bytes {
+                objects.push(vec![]);
                 cur_len = 0;
             }
-            cur_len += b.1.len();
-            groups.last_mut().unwrap().push(b);
+            cur_len += n;
+            objects.last_mut().unwrap().push(it);
         }
-        let uploaded = par_map(groups, self.cfg.upload_threads, |g| -> Result<Vec<(u32, Loc)>> {
-            let obj = ObjRef::seg(format::new_id());
-            let mut body = Vec::with_capacity(g.iter().map(|b| b.1.len()).sum());
+        let uploaded = par_map(objects, self.cfg.upload_threads, |g| -> Result<Vec<(u32, Loc)>> {
+            let id = format::new_id();
+            let obj = ObjRef::seg(id);
+            let mut body = Vec::with_capacity(g.iter().map(|it| match it {
+                Item::Page(_, b) | Item::Group(_, b) => b.len(),
+            }).sum());
             let mut locs = vec![];
-            for (p, blob) in g {
-                locs.push((p, Loc { obj, off: body.len() as u32, len: blob.len() as u32 }));
-                body.extend_from_slice(&blob);
+            for it in g {
+                match it {
+                    Item::Page(p, blob) => {
+                        locs.push((p, Loc { obj, off: body.len() as u32, len: blob.len() as u32 }));
+                        body.extend_from_slice(&blob);
+                    }
+                    Item::Group(ps, bytes) => {
+                        self.stats.grouped_pages.fetch_add(ps.len() as u64, Relaxed);
+                        for (slot, p) in ps.into_iter().enumerate() {
+                            locs.push((p, Loc::in_group(id, body.len() as u32, bytes.len() as u32, slot as u8)));
+                        }
+                        body.extend_from_slice(&bytes);
+                    }
+                }
             }
             self.store.put(&self.key(&obj.key()), body, PutMode::Overwrite)?;
             Ok(locs)
@@ -1593,7 +1786,7 @@ impl Database {
             }
         }
         let n_pages = moved.len() as u64;
-        let n_bytes: u64 = moved.iter().map(|(_, l)| l.len as u64).sum();
+        let n_bytes: u64 = moved.iter().map(|(_, l)| if l.obj.is_group() { 0 } else { l.len as u64 }).sum();
         // The same version, with the moved pages' new locations.
         let merged = Snapshot { version: root.r.version, page_size: root.page_size, db_pages: root.db_pages, ckpt: Some(root.clone()), delta: moved, chain: 0 };
         let mut new_snap = self.checkpoint(&merged)?;

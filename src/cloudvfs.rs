@@ -7,7 +7,7 @@ use crate::vfs::{self, FileImpl, LOCK_NONE, LOCK_RESERVED, LOCK_SHARED, SQLITE_I
 use crate::wal::{ShmConn, Wal, WalFile};
 use libsqlite3_sys as ffi;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -157,7 +157,7 @@ impl VfsImpl for CloudVfs {
             if self.cfg.read_only {
                 out = (out & !(ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE)) | ffi::SQLITE_OPEN_READONLY;
             }
-            return Ok((Box::new(MainFile { db, level: LOCK_NONE, pin: None, overlay: None, txn: None, wal, shm: None, reader: Default::default() }), out));
+            return Ok((Box::new(MainFile { db, level: LOCK_NONE, pin: None, overlay: None, txn: None, wal, shm: None, reader: Default::default(), proj: Default::default() }), out));
         }
         if flags & ffi::SQLITE_OPEN_WAL != 0 {
             let w = name.and_then(|n| self.wal_for(n)).ok_or(vfs::SQLITE_CANTOPEN)?;
@@ -231,7 +231,43 @@ struct MainFile {
     shm: Option<ShmConn>,
     /// Read-ahead state of this connection.
     reader: Mutex<crate::readahead::Reader>,
+    /// Projected pages (see `projection`).
+    proj: ProjState,
 }
+
+/// What the file knows to decide whether a page read may be projected.
+#[derive(Default)]
+struct ProjState {
+    /// The statement that last started on the connection, if it may get
+    /// projected pages.
+    active: Option<Active>,
+    /// The connection that sent it. A second one means a shared cache
+    /// (several connections on one file): projection is then off for good.
+    db: usize,
+    shared: bool,
+    /// Which table (by root page) each page belongs to, learned from the
+    /// table interior pages SQLite read on its way down, in the version
+    /// `version`. Only pages SQLite reached from a projected table's root
+    /// are here.
+    owner: HashMap<u32, u32>,
+    walked: HashSet<u32>,
+    version: u64,
+    /// Page 1's schema cookie and the usable page size, in `version`.
+    header: Option<(u32, usize)>,
+    /// Pages handed out by `fetch` and not yet released.
+    mapped: HashMap<usize, Box<[u8]>>,
+}
+
+struct Active {
+    db: *mut ffi::sqlite3,
+    stmt: *mut ffi::sqlite3_stmt,
+    sql: String,
+    proj: Arc<crate::projection::Projection>,
+}
+
+// The pointers are only compared, and used to ask SQLite which statements
+// are running, from SQLite's own calls on the connection's thread.
+unsafe impl Send for Active {}
 
 impl MainFile {
     fn snap(&self) -> Arc<Snapshot> {
@@ -400,6 +436,133 @@ impl FileImpl for MainFile {
         Ok(self.page_size() as u64 * self.size_pages() as u64)
     }
 
+    /// Projected pages (see `projection`), and nothing else: for any page
+    /// it does not project this returns null, and SQLite reads the page
+    /// whole with `read`. A page is projected only if all of these hold:
+    /// - the connection is reading, not writing (SHARED lock, no changes of
+    ///   its own), in rollback mode, and no other connection shares the file;
+    /// - exactly one statement is running on the connection, and it is the
+    ///   read-only query whose plan was sent when it started (same text, same
+    ///   schema version as the version read);
+    /// - the page is a table leaf page reached, in this version, from the
+    ///   root of a table in that plan.
+    /// SQLite takes pages from `fetch` without putting them in its page
+    /// cache, so no other statement can see a projected page.
+    fn fetch(&mut self, off: u64, amt: usize) -> Result<*mut u8, c_int> {
+        let none = Ok(std::ptr::null_mut());
+        if self.proj.active.is_none() || self.proj.shared || self.shm.is_some() || self.overlay.is_some() || self.level != LOCK_SHARED {
+            return none;
+        }
+        let ps = self.page_size() as usize;
+        if ps == 0 || amt != ps || off % ps as u64 != 0 {
+            return none;
+        }
+        let pgno = (off / ps as u64) as u32 + 1;
+        if pgno <= 1 || self.proj.walked.contains(&pgno) {
+            return none;
+        }
+        let snap = self.snap();
+        if self.proj.version != snap.version {
+            self.proj.version = snap.version;
+            self.proj.owner.clear();
+            self.proj.walked.clear();
+            self.proj.header = None;
+        }
+        let a = self.proj.active.as_ref().unwrap();
+        let root = if a.proj.tables.contains_key(&pgno) { pgno } else { match self.proj.owner.get(&pgno) { Some(&r) => r, None => return none } };
+        let Some(keep) = a.proj.tables.get(&root) else { return none };
+        // The statement running now must be that query, alone.
+        unsafe {
+            let mut s = ffi::sqlite3_next_stmt(a.db, std::ptr::null_mut());
+            let mut busy = 0;
+            while !s.is_null() {
+                if ffi::sqlite3_stmt_busy(s) != 0 {
+                    busy += 1;
+                    if s != a.stmt {
+                        return none;
+                    }
+                }
+                s = ffi::sqlite3_next_stmt(a.db, s);
+            }
+            let sql = ffi::sqlite3_sql(a.stmt);
+            if busy != 1 || sql.is_null() || std::ffi::CStr::from_ptr(sql).to_bytes() != a.sql.as_bytes() {
+                return none;
+            }
+        }
+        let keep = keep.clone();
+        let (cookie, root_ok) = (a.proj.cookie, root);
+        // Page 1 is the same throughout a version: read it once per version.
+        let (db_cookie, usable) = match self.proj.header {
+            Some(h) => h,
+            None => {
+                let mut p1 = vec![0u8; ps];
+                if self.page(1, &mut p1).is_err() {
+                    return none;
+                }
+                let h = (u32::from_be_bytes([p1[40], p1[41], p1[42], p1[43]]), ps - p1[20] as usize);
+                self.proj.header = Some(h);
+                h
+            }
+        };
+        if db_cookie != cookie {
+            return none;
+        }
+        // A leaf stored in a column group: fetch only the columns needed,
+        // unless the whole page is already here.
+        let snap = self.snap();
+        let located = match self.db.locate(&snap, pgno) {
+            // Read-ahead moves along here; for other pages, in `page`.
+            Ok(Some(l)) if l.obj.is_group() => self.db.advance(&mut self.reader.lock(), &snap, pgno, Some(&keep)),
+            other => other,
+        };
+        let projected = match located {
+            Ok(Some(loc)) if loc.obj.is_group() => match self.db.peek(&snap, pgno) {
+                Some(full) => crate::projection::project_leaf(&full, usable, &keep),
+                None => match {
+                    self.db.fetcher.wait(&crate::readahead::projecting_key(&loc), std::time::Duration::from_secs(30));
+                    self.db.group_projected(&loc, &keep).and_then(|g| g.page(loc.slot(), pgno))
+                } {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        log::warn!("projected read of page {pgno} failed: {e}");
+                        None
+                    }
+                },
+            },
+            _ => {
+                let mut page = vec![0u8; ps];
+                if self.page(pgno, &mut page).is_err() {
+                    return none;
+                }
+                if let Some(children) = crate::projection::interior_children(&page) {
+                    for c in children {
+                        self.proj.owner.insert(c, root_ok);
+                    }
+                    self.proj.walked.insert(pgno);
+                    return none;
+                }
+                crate::projection::project_leaf(&page, usable, &keep)
+            }
+        };
+        match projected {
+            Some(p) if p.len() == ps => {
+                let mut b = p.into_boxed_slice();
+                let ptr = b.as_mut_ptr();
+                self.db.stats.projected_pages.fetch_add(1, Relaxed);
+                self.proj.mapped.insert(ptr as usize, b);
+                Ok(ptr)
+            }
+            _ => none,
+        }
+    }
+
+    fn unfetch(&mut self, _off: u64, p: *mut u8) -> c_int {
+        if !p.is_null() {
+            self.proj.mapped.remove(&(p as usize));
+        }
+        SQLITE_OK
+    }
+
     fn lock(&mut self, want: c_int) -> c_int {
         if want >= LOCK_RESERVED && self.db.cfg.read_only {
             return vfs::SQLITE_READONLY;
@@ -439,8 +602,20 @@ impl FileImpl for MainFile {
     fn file_control(&mut self, op: c_int, arg: *mut c_void) -> c_int {
         match op {
             ffi::SQLITE_FCNTL_COMMIT_PHASETWO => self.commit(),
-            crate::hints::FCNTL_PROBE => SQLITE_OK,
-            crate::hints::FCNTL_SCHEMA_COOKIE if !self.db.cfg.read_ahead => vfs::SQLITE_NOTFOUND,
+            crate::hints::FCNTL_PROBE => {
+                // Sent by each connection opening on this file, with itself.
+                let d = arg as usize;
+                if d != 0 {
+                    if self.proj.db == 0 {
+                        self.proj.db = d;
+                    } else if self.proj.db != d {
+                        self.proj.shared = true;
+                        self.proj.active = None;
+                    }
+                }
+                SQLITE_OK
+            }
+            crate::hints::FCNTL_SCHEMA_COOKIE if !self.db.cfg.read_ahead && !self.db.cfg.project_columns => vfs::SQLITE_NOTFOUND,
             crate::hints::FCNTL_SCHEMA_COOKIE => {
                 // The cookie SQLite bumps on every schema change (page 1,
                 // offset 40): plans cached under an old one are not used.
@@ -452,6 +627,19 @@ impl FileImpl for MainFile {
                 unsafe { *(arg as *mut u32) = cookie };
                 SQLITE_OK
             }
+            crate::hints::FCNTL_PROJECT => {
+                self.proj.active = None;
+                if !arg.is_null() && self.db.cfg.project_columns && !self.proj.shared {
+                    let p = unsafe { &*(arg as *const crate::hints::Project) };
+                    if self.proj.db == p.db as usize {
+                        self.proj.active = Some(Active { db: p.db, stmt: p.stmt, sql: p.sql.clone(), proj: p.proj.clone() });
+                    }
+                }
+                let keep = self.proj.active.as_ref().map(|a| a.proj.tables.clone()).unwrap_or_default();
+                self.reader.lock().project(keep);
+                SQLITE_OK
+            }
+            crate::hints::FCNTL_SCANS if !self.db.cfg.read_ahead => SQLITE_OK,
             crate::hints::FCNTL_SCANS => {
                 let hints = unsafe { &*(arg as *const Vec<crate::readahead::ScanHint>) };
                 self.reader.lock().hint(hints);
@@ -502,7 +690,7 @@ impl FileImpl for MainFile {
                 let c = &self.db.cache.stats;
                 let d = &self.db.stats;
                 Some(Ok(Some(format!(
-                    "version={} gets={} get_bytes={} puts={} put_bytes={} lists={} cache_hits={} cache_misses={} cache_used={} commits={} conflicts={} checkpoints={} staged_pages={} page_fetches={} prefetched_pages={} hinted_streams={} detected_streams={}",
+                    "version={} gets={} get_bytes={} puts={} put_bytes={} lists={} cache_hits={} cache_misses={} cache_used={} commits={} conflicts={} checkpoints={} staged_pages={} page_fetches={} prefetched_pages={} projected_pages={} grouped_pages={} hinted_streams={} detected_streams={}",
                     self.snap().version,
                     s.gets.load(Relaxed),
                     s.get_bytes.load(Relaxed),
@@ -518,6 +706,8 @@ impl FileImpl for MainFile {
                     d.staged_pages.load(Relaxed),
                     d.page_fetches.load(Relaxed),
                     d.prefetched_pages.load(Relaxed),
+                    d.projected_pages.load(Relaxed),
+                    d.grouped_pages.load(Relaxed),
                     d.hinted_streams.load(Relaxed),
                     d.detected_streams.load(Relaxed),
                 ))))

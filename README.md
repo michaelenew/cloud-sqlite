@@ -35,6 +35,11 @@ See [PLAN.md](PLAN.md) for the design reasoning.
    pattern of pages SQLite asks for. Merging stores each table's pages
    together, so a scan reads few, large objects. Temporary files (sorts, big joins) spill to local
    disk or to the bucket instead of growing in memory.
+   **A query fetches only the columns it reads.** Merging stores the rows
+   of each large table column by column, in groups of about 1 MB, and a
+   query that reads 1 column of a 256-column table fetches about 1/60 of
+   the table (see [Column-shaped reads](#column-shaped-reads)). SQLite still
+   sees ordinary pages; the file format inside SQLite is unchanged.
 5. **The writer keeps the bucket tidy.** Every so often it writes a
    checkpoint (a compact page map), merges small objects into large sorted
    ones, and deletes what nobody can reach. It knows what is in use because
@@ -89,7 +94,8 @@ Useful settings on `Config` (all have defaults): `mem_cache_bytes`,
 `read_only`, `refresh_interval`, `gc_retention` (extra history to keep,
 zero by default), `gc_grace`, `reader_lease`, `tracker_interval`,
 `checkpoint_log_entries`, `merge_below_bytes`, `read_ahead` (on by
-default), `fetch_threads` (16), `relayout_min_leaves` (64: tables with at
+default), `project_columns` (on: see
+[Column-shaped reads](#column-shaped-reads)), `fetch_threads` (16), `relayout_min_leaves` (64: tables with at
 least this many leaf pages get regrouped by merging when they are scattered).
 
 Read-ahead installs a statement hook (`sqlite3_trace_v2`) on each
@@ -115,6 +121,53 @@ extended codes: `IOERR_CONFLICT` (another writer committed first; retry the
 transaction), `IOERR_IN_DOUBT` (the commit request failed in a way that does
 not tell whether it landed; reopen or `PRAGMA cloudsqlite_refresh` and look),
 and `IOERR_STORE` (the bucket could not be reached).
+
+## Column-shaped reads
+
+A row store keeps each row's values together, so reading one column of a
+wide table normally means fetching every column. cloud-sqlite avoids that
+in two steps, with no settings and no change to your schema:
+
+1. **Storage.** When the writer merges a table with at least 8 leaf pages,
+   it stores its rows in *column groups*: up to 256 pages of one table,
+   kept as a short "skeleton" (row ids and how many columns each row has)
+   followed by one compressed block per column. A group can still be turned
+   back into exact SQLite pages, so anything that wants a whole page (a
+   lookup, `SELECT *`, an update) gets one.
+2. **Reading.** Before a statement runs, the VFS works out which columns of
+   which tables it can touch (from SQLite's authorizer and its compiled
+   program). While that statement runs, it hands SQLite *projected* pages:
+   real leaf pages in which every column the statement does not read is
+   NULL. Those pages are built from the skeleton and the needed column
+   blocks only, so only those are fetched. They go to SQLite through its
+   memory-mapping interface (`xFetch`), which never puts them in SQLite's
+   page cache, so a later statement that reads more columns cannot see
+   them.
+
+Projection is used only when it is certain to be safe; otherwise the
+statement gets ordinary whole pages. It needs a read-only `SELECT` (or
+`WITH`/`VALUES`) running alone on its connection, outside a write
+transaction and outside WAL mode, on tables without `VIRTUAL` generated
+columns or `WITHOUT ROWID`, with no virtual tables and no temporary table
+or view shadowing a name it uses. The full list of rules is in
+`src/cloudvfs.rs` (`MainFile::fetch`) and `src/hints.rs`. A differential
+fuzz test (`tests/projection_fuzz.rs`) runs random schemas and queries,
+with writes, merges and shadowing temporary objects, against an identical
+database with projection off, and checks that every result is the same.
+
+Side effects to know about:
+
+- The VFS sets `PRAGMA mmap_size` on each connection (that switches on
+  `xFetch`; no file is actually memory-mapped).
+- Before each query that could be projected, it runs a short query on
+  your connection to list temporary tables and views
+  (`temp.sqlite_schema`). An authorizer you set on the connection sees that
+  read; if it refuses it, the statement simply gets whole pages. (Planning
+  itself happens on a separate private connection.)
+- Databases merged by this version contain column groups, which older
+  versions of cloud-sqlite cannot read.
+- Set `project_columns: false` to turn projection off; column groups are
+  still written and read whole.
 
 ## Object stores
 
