@@ -22,7 +22,12 @@
 //!
 //! Environment: ROWS (default 1000000), DIR (work directory), S3_ENDPOINT,
 //! BUCKET (default csq), HTTPFS (path of DuckDB's httpfs extension file),
-//! LOOKUPS (point lookups to time, default 2000), STANCHION, SKIP_UPDATES.
+//! LOOKUPS (point lookups to time, default 2000), STANCHION, SKIP_UPDATES,
+//! S3_KEY and S3_SECRET (default "test"), MERGE (0: do not merge cloud
+//! databases after loading), PROJECT (0: whole pages only), FETCH_THREADS,
+//! PROXY_STATS (port of latency_proxy.go's totals endpoint: each result then
+//! carries net_requests and net_mib, what crossed the network in its last
+//! timed run).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,8 +37,46 @@ fn env(k: &str, d: &str) -> String {
 }
 
 fn emit(system: &str, test: &str, ms: f64, extra: &str) {
-    println!("{{\"system\":\"{system}\",\"test\":\"{test}\",\"ms\":{ms:.3}{extra}}}");
+    let net = net_since_start();
+    MARK.set(None);
+    println!("{{\"system\":\"{system}\",\"test\":\"{test}\",\"ms\":{ms:.3}{extra}{net}}}");
 }
+
+/// Request and byte totals of the latency proxy (`PROXY_STATS` = the port
+/// of its totals endpoint), or `None` when not set.
+fn proxy_totals() -> Option<(u64, u64, u64, u64)> {
+    use std::io::{Read, Write};
+    let port = std::env::var("PROXY_STATS").ok()?;
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().ok()?)).ok()?;
+    s.write_all(b"GET / HTTP/1.0\r\n\r\n").ok()?;
+    let mut body = String::new();
+    s.read_to_string(&mut body).ok()?;
+    let line = body.rsplit("\r\n\r\n").next()?.trim();
+    let v: Vec<u64> = line.split(' ').filter_map(|x| x.parse().ok()).collect();
+    // The fourth field (the proxy's clock) is there from latency_proxy.go's
+    // second version on.
+    (v.len() >= 3).then(|| (v[0], v[1], v[2], v.get(3).copied().unwrap_or(0)))
+}
+
+thread_local! {
+    static MARK: std::cell::Cell<Option<(u64, u64, u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Start timing: also notes the proxy's totals, so the next `emit` can say
+/// what crossed the network since.
+fn start() -> Instant {
+    MARK.set(proxy_totals());
+    Instant::now()
+}
+
+/// What crossed the proxy since the last `start`, as JSON fields.
+fn net_since_start() -> String {
+    match (MARK.get(), proxy_totals()) {
+        (Some(a), Some(b)) => format!(",\"net_requests\":{},\"net_mib\":{:.2},\"net_window_us\":[{},{}]", b.0 - a.0, (b.2 - a.2) as f64 / 1048576.0, a.3, b.3),
+        _ => String::new(),
+    }
+}
+
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -175,7 +218,7 @@ fn lite(cx: &Ctx, c: rusqlite::Connection) -> Conn {
 fn writes(cx: &Ctx, c: &Conn, duck: bool) {
     let s = &cx.system;
     c.batch(if cx.col { SCHEMA_COL } else { SCHEMA });
-    let t = Instant::now();
+    let t = start();
     c.batch(&format!("BEGIN; {} COMMIT;", load_sql(duck, cx.rows)));
     if duck {
         c.batch("CHECKPOINT");
@@ -183,7 +226,7 @@ fn writes(cx: &Ctx, c: &Conn, duck: bool) {
     emit(s, "bulk_load", ms(t.elapsed()), &format!(",\"rows\":{}", cx.rows));
 
     let n = 1000;
-    let t = Instant::now();
+    let t = start();
     for i in 0..n {
         c.exec_id(
             "INSERT INTO orders VALUES (?, 1, 1, 1, 9.99, 'new', 1700000000, 'small transaction')",
@@ -198,7 +241,7 @@ fn writes(cx: &Ctx, c: &Conn, duck: bool) {
     }
 
     let ids = rand_ids(n as usize, cx.rows, 7);
-    let t = Instant::now();
+    let t = start();
     for id in &ids {
         c.exec_id("UPDATE orders SET qty = qty + 1 WHERE id = ?", *id);
     }
@@ -211,7 +254,7 @@ fn writes(cx: &Ctx, c: &Conn, duck: bool) {
         }
     };
     stats("before bulk update");
-    let t = Instant::now();
+    let t = start();
     c.batch("UPDATE orders SET price = price * 1.01 WHERE id % 10 = 0");
     stats("after bulk update");
     emit(s, "bulk_update_10pct", ms(t.elapsed()), "");
@@ -219,7 +262,7 @@ fn writes(cx: &Ctx, c: &Conn, duck: bool) {
     // Reference experiment, not a feature: indexes that hold every column
     // the analytic queries read, so those queries never touch full rows.
     if std::env::var("COVERING").as_deref() == Ok("1") {
-        let t = Instant::now();
+        let t = start();
         c.batch(
             "CREATE INDEX orders_status_cover ON orders(status, qty, price);
              CREATE INDEX orders_created ON orders(created_at);
@@ -236,7 +279,7 @@ fn reads(cx: &Ctx, open: &dyn Fn() -> Conn) {
     let mut cold = vec![];
     for (i, id) in rand_ids(5, cx.rows, 11).into_iter().enumerate() {
         let c = open();
-        let t = Instant::now();
+        let t = start();
         let v = c.with_id(LOOKUP, id);
         cold.push(ms(t.elapsed()));
         assert!(v > 0.0, "lookup {i} found nothing");
@@ -247,12 +290,12 @@ fn reads(cx: &Ctx, open: &dyn Fn() -> Conn) {
     // median of three more (warm).
     for (name, sql) in QUERIES {
         let c = open();
-        let t = Instant::now();
+        let t = start();
         let first = c.f64(sql);
         emit(s, &format!("{name}_cold"), ms(t.elapsed()), &format!(",\"result\":{first:.2}"));
         let mut warm = vec![];
         for _ in 0..3 {
-            let t = Instant::now();
+            let t = start();
             let v = c.f64(sql);
             warm.push(ms(t.elapsed()));
             assert!((v - first).abs() < 1e-6 * first.abs().max(1.0));
@@ -267,13 +310,13 @@ fn reads(cx: &Ctx, open: &dyn Fn() -> Conn) {
     for id in &ids {
         c.with_id(LOOKUP, *id);
     }
-    let t = Instant::now();
+    let t = start();
     for id in &ids {
         c.with_id(LOOKUP, *id);
     }
     emit(s, "point_lookup_warm", ms(t.elapsed()) / ids.len() as f64, ",\"per\":\"lookup\"");
     let starts = rand_ids(cx.lookups / 10, cx.rows - 1000, 17);
-    let t = Instant::now();
+    let t = start();
     for a in &starts {
         c.with_id(RANGE, *a);
     }
@@ -284,9 +327,10 @@ fn duck_s3_setup(c: &duckdb::Connection) {
     let ext = env("HTTPFS", "");
     let ep = env("S3_ENDPOINT", "http://127.0.0.1:5056");
     let host = ep.trim_start_matches("http://");
+    let (key, secret) = (env("S3_KEY", "test"), env("S3_SECRET", "test"));
     c.execute_batch(&format!(
         "INSTALL '{ext}'; LOAD httpfs;
-         CREATE SECRET (TYPE s3, KEY_ID 'test', SECRET 'test', ENDPOINT '{host}', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1');"
+         CREATE SECRET (TYPE s3, KEY_ID '{key}', SECRET '{secret}', ENDPOINT '{host}', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1');"
     ))
     .unwrap();
 }
@@ -313,9 +357,41 @@ fn cloud_open(cx: &Ctx, store: Arc<dyn cloudsqlite::store::Store>, n: &std::sync
     if std::env::var("READ_AHEAD").as_deref() == Ok("0") {
         cfg.read_ahead = false;
     }
+    // PROJECT=0: whole pages only, to compare.
+    cfg.project_columns = env("PROJECT", "1") != "0";
+    if let Ok(n) = std::env::var("FETCH_THREADS") {
+        cfg.fetch_threads = n.parse().unwrap();
+    }
+    // So that cleanup after merging may delete what the merge replaced
+    // (this process is the only writer; everything here is young).
+    cfg.tracker_interval = Duration::from_millis(200);
+    cfg.gc_grace = Duration::ZERO;
     MACHINES.lock().unwrap().push(cloudsqlite::register(&name, cfg).unwrap());
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
     lite(cx, rusqlite::Connection::open_with_flags_and_vfs("bench", flags, name.as_str()).unwrap())
+}
+
+/// Merge the loaded data into its long-term layout, as the writer's
+/// background merge would over time (pass after pass, each bounded), then
+/// delete what the merges replaced so the stored size counts live data.
+fn merge_all(system: &str, c: &Conn) {
+    let Conn::Lite(l) = c else { return };
+    let t = start();
+    l.execute_batch("PRAGMA cloudsqlite_checkpoint").unwrap();
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        let r: String = l.query_row("PRAGMA cloudsqlite_gc = 0", [], |r| r.get(0)).unwrap();
+        if r.contains("merged_objects=0 ") || passes >= 50 {
+            break;
+        }
+    }
+    emit(system, "merge", ms(t.elapsed()), &format!(",\"passes\":{passes}"));
+    // Cleanup keeps the checkpoint the newest commit was built on: one more
+    // commit (that changes no data) lets it drop the pre-merge one.
+    l.execute_batch("CREATE TABLE gc_nudge(x); DROP TABLE gc_nudge;").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    l.execute_batch("PRAGMA cloudsqlite_gc = 0").unwrap();
 }
 
 /// Every run writes under its own prefix in the bucket.
@@ -325,8 +401,8 @@ fn run_prefix() -> String {
 
 fn s3_store(prefix_bucket: &str) -> Arc<dyn cloudsqlite::store::Store> {
     unsafe {
-        std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-        std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
+        std::env::set_var("AWS_ACCESS_KEY_ID", env("S3_KEY", "test"));
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", env("S3_SECRET", "test"));
         std::env::set_var("AWS_REGION", "us-east-1");
     }
     cloudsqlite::s3::ObjStore::s3(prefix_bucket, Some(&env("S3_ENDPOINT", "http://127.0.0.1:5056"))).unwrap()
@@ -387,7 +463,12 @@ fn main() {
                 s3_store(&env("BUCKET", "csq"))
             };
             // A fresh database name per run, so S3 runs do not see old data.
-            writes(&cx, &cloud_open(&cx, store.clone(), &n), false);
+            let c = cloud_open(&cx, store.clone(), &n);
+            writes(&cx, &c, false);
+            if env("MERGE", "1") != "0" {
+                merge_all(&cx.system, &c);
+            }
+            drop(c);
             let bytes: u64 = store.list(&format!("{}bench/", run_prefix()), None).unwrap().iter().map(|m| m.size).sum();
             size_mib = bytes as f64 / 1048576.0;
             reads(&cx, &|| cloud_open(&cx, store.clone(), &n));
@@ -399,7 +480,7 @@ fn main() {
             // Writes: build in memory, then export. Small transactions have
             // no equivalent on Parquet files.
             c.execute_batch(SCHEMA).unwrap();
-            let t = Instant::now();
+            let t = start();
             c.execute_batch(&load_sql(true, cx.rows)).unwrap();
             c.execute_batch(&format!(
                 "COPY orders TO 's3://{bucket}/pq/orders.parquet' (FORMAT parquet);

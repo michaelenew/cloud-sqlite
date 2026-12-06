@@ -589,6 +589,14 @@ impl Database {
         (self.cache.budget() / 4 / ps / 2).max(4)
     }
 
+    /// Largest window of a projected stream, in pages. It holds little
+    /// memory per page (only the columns read), so it is sized to keep
+    /// every fetch thread busy twice over with whole column groups (up to
+    /// 256 pages each), rather than by the cache.
+    fn projected_window(&self, max: usize) -> usize {
+        max.max(self.cfg.fetch_threads.max(1) * 2 * crate::colgroup::MAX_PAGES)
+    }
+
     /// `read_page` for a connection: keeps its read-ahead going.
     pub fn read_page_with(&self, rd: &mut Reader, snap: &Arc<Snapshot>, pgno: u32, out: &mut [u8]) -> crate::engine::Result<()> {
         let loc = if self.cfg.read_ahead { self.advance(rd, snap, pgno, None)? } else { self.locate(snap, pgno)? };
@@ -626,10 +634,13 @@ impl Database {
                 let first = if h.limited { (self.cfg.read_ahead_bytes / ps).max(8) } else { max / 8 };
                 let mut s = Stream::new(Some(h.root), it, first, max);
                 s.keep = rd.keep.get(&h.root).cloned();
-                // A projected scan fetches a small part of each page: start
-                // at the full window, since what it holds ahead is small.
-                if s.keep.is_some() && !h.limited {
-                    s.window = s.max;
+                // A projected scan fetches a small part of each page: allow
+                // a wider window, and start at it.
+                if s.keep.is_some() {
+                    s.max = self.projected_window(max);
+                    if !h.limited {
+                        s.window = s.max;
+                    }
                 }
                 s.top_up(self, snap);
                 self.stats.hinted_streams.fetch_add(1, Relaxed);
@@ -713,6 +724,7 @@ impl Database {
             let ps = snap.page_size.max(512) as usize;
             // Projected pages cost little each: start wider.
             let first = if keep.is_some() { max / 8 } else { self.cfg.read_ahead_bytes / ps };
+            let max = if keep.is_some() { self.projected_window(max) } else { max };
             let mut s = Stream::new(None, it, first.max(8), max);
             s.keep = keep.cloned();
             s.top_up(self, snap);

@@ -124,7 +124,7 @@ impl Config {
             checkpoint_log_entries: 64,
             checkpoint_pages: 50_000,
             upload_threads: 8,
-            fetch_threads: 16,
+            fetch_threads: 64,
             read_ahead: true,
             project_columns: true,
             commit_retries: 3,

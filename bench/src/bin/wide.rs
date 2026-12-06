@@ -23,8 +23,46 @@ fn env(k: &str, d: &str) -> String {
 }
 
 fn emit(system: &str, width: usize, test: &str, ms: f64, extra: &str) {
-    println!("{{\"system\":\"{system}\",\"width\":{width},\"test\":\"{test}\",\"ms\":{ms:.3}{extra}}}");
+    let net = net_since_start();
+    MARK.set(None);
+    println!("{{\"system\":\"{system}\",\"width\":{width},\"test\":\"{test}\",\"ms\":{ms:.3}{extra}{net}}}");
 }
+
+/// Request and byte totals of the latency proxy (`PROXY_STATS` = the port
+/// of its totals endpoint), or `None` when not set.
+fn proxy_totals() -> Option<(u64, u64, u64, u64)> {
+    use std::io::{Read, Write};
+    let port = std::env::var("PROXY_STATS").ok()?;
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().ok()?)).ok()?;
+    s.write_all(b"GET / HTTP/1.0\r\n\r\n").ok()?;
+    let mut body = String::new();
+    s.read_to_string(&mut body).ok()?;
+    let line = body.rsplit("\r\n\r\n").next()?.trim();
+    let v: Vec<u64> = line.split(' ').filter_map(|x| x.parse().ok()).collect();
+    // The fourth field (the proxy's clock) is there from latency_proxy.go's
+    // second version on.
+    (v.len() >= 3).then(|| (v[0], v[1], v[2], v.get(3).copied().unwrap_or(0)))
+}
+
+thread_local! {
+    static MARK: std::cell::Cell<Option<(u64, u64, u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Start timing: also notes the proxy's totals, so the next `emit` can say
+/// what crossed the network since.
+fn start() -> Instant {
+    MARK.set(proxy_totals());
+    Instant::now()
+}
+
+/// What crossed the proxy since the last `start`, as JSON fields.
+fn net_since_start() -> String {
+    match (MARK.get(), proxy_totals()) {
+        (Some(a), Some(b)) => format!(",\"net_requests\":{},\"net_mib\":{:.2},\"net_window_us\":[{},{}]", b.0 - a.0, (b.2 - a.2) as f64 / 1048576.0, a.3, b.3),
+        _ => String::new(),
+    }
+}
+
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -162,7 +200,7 @@ fn rand_ids(n: usize, max: u64, seed: u64) -> Vec<i64> {
 
 fn writes(cx: &Ctx, c: &Conn, duck: bool) {
     c.batch(&schema(cx.width));
-    let t = Instant::now();
+    let t = start();
     c.batch(&format!("BEGIN; {} COMMIT;", load_sql(duck, cx.width, cx.rows)));
     if duck {
         c.batch("CHECKPOINT");
@@ -170,7 +208,7 @@ fn writes(cx: &Ctx, c: &Conn, duck: bool) {
     emit(&cx.system, cx.width, "bulk_load", ms(t.elapsed()), "");
     let sql = insert_sql(duck, cx.width);
     let n = 200;
-    let t = Instant::now();
+    let t = start();
     for i in 0..n {
         c.insert(&sql, cx.rows as i64 + 1 + i);
     }
@@ -182,7 +220,7 @@ fn reads(cx: &Ctx, open: &dyn Fn() -> Conn) {
     for (name, sql) in QUERIES {
         let c = open();
         let before = c.fetched();
-        let t = Instant::now();
+        let t = start();
         let first = c.f64(sql);
         let el = ms(t.elapsed());
         let extra = match (before, c.fetched()) {
@@ -192,7 +230,7 @@ fn reads(cx: &Ctx, open: &dyn Fn() -> Conn) {
         emit(s, w, &format!("{name}_first"), el, &extra);
         let mut again = vec![];
         for _ in 0..3 {
-            let t = Instant::now();
+            let t = start();
             let v = c.f64(sql);
             again.push(ms(t.elapsed()));
             assert!((v - first).abs() < 1e-6 * first.abs().max(1.0));
@@ -202,7 +240,7 @@ fn reads(cx: &Ctx, open: &dyn Fn() -> Conn) {
     let mut cold = vec![];
     for id in rand_ids(5, cx.rows, 11) {
         let c = open();
-        let t = Instant::now();
+        let t = start();
         assert_eq!(c.row(id), w + 1);
         cold.push(ms(t.elapsed()));
     }
@@ -212,7 +250,7 @@ fn reads(cx: &Ctx, open: &dyn Fn() -> Conn) {
     for id in &ids {
         c.row(*id);
     }
-    let t = Instant::now();
+    let t = start();
     for id in &ids {
         c.row(*id);
     }
@@ -223,17 +261,18 @@ fn duck_s3_setup(c: &duckdb::Connection) {
     let ext = env("HTTPFS", "");
     let ep = env("S3_ENDPOINT", "http://127.0.0.1:5056");
     let host = ep.trim_start_matches("http://");
+    let (key, secret) = (env("S3_KEY", "test"), env("S3_SECRET", "test"));
     c.execute_batch(&format!(
         "INSTALL '{ext}'; LOAD httpfs;
-         CREATE SECRET (TYPE s3, KEY_ID 'test', SECRET 'test', ENDPOINT '{host}', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1');"
+         CREATE SECRET (TYPE s3, KEY_ID '{key}', SECRET '{secret}', ENDPOINT '{host}', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1');"
     ))
     .unwrap();
 }
 
 fn s3_store(bucket: &str) -> Arc<dyn cloudsqlite::store::Store> {
     unsafe {
-        std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-        std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
+        std::env::set_var("AWS_ACCESS_KEY_ID", env("S3_KEY", "test"));
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", env("S3_SECRET", "test"));
         std::env::set_var("AWS_REGION", "us-east-1");
     }
     cloudsqlite::s3::ObjStore::s3(bucket, Some(&env("S3_ENDPOINT", "http://127.0.0.1:5056"))).unwrap()
@@ -259,6 +298,9 @@ fn cloud_open(store: Arc<dyn cloudsqlite::store::Store>, n: &std::sync::atomic::
     cfg.gc_grace = Duration::ZERO;
     // PROJECT=0: whole pages only, to compare.
     cfg.project_columns = env("PROJECT", "1") != "0";
+    if let Ok(n) = std::env::var("FETCH_THREADS") {
+        cfg.fetch_threads = n.parse().unwrap();
+    }
     if let Ok(mb) = std::env::var("CACHE_MB") {
         cfg.mem_cache_bytes = mb.parse::<usize>().unwrap() << 20;
     }
@@ -310,7 +352,7 @@ fn main() {
             // Merge the loaded data into its long-term layout, as the
             // background merge would; this is what lays big tables out in
             // column groups.
-            let t = Instant::now();
+            let t = start();
             c.batch("PRAGMA cloudsqlite_checkpoint");
             // Each pass merges a bounded amount; the background merge would
             // keep going, pass after pass, until nothing is left.
@@ -341,7 +383,7 @@ fn main() {
             let c = duckdb::Connection::open_in_memory().unwrap();
             duck_s3_setup(&c);
             c.execute_batch(&schema(width)).unwrap();
-            let t = Instant::now();
+            let t = start();
             // Plus the rows the others insert one at a time (Parquet files
             // cannot take single-row inserts), so every system holds the
             // same data and gives the same answers.

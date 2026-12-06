@@ -95,7 +95,7 @@ Useful settings on `Config` (all have defaults): `mem_cache_bytes`,
 zero by default), `gc_grace`, `reader_lease`, `tracker_interval`,
 `checkpoint_log_entries`, `merge_below_bytes`, `read_ahead` (on by
 default), `project_columns` (on: see
-[Column-shaped reads](#column-shaped-reads)), `fetch_threads` (16), `relayout_min_leaves` (64: tables with at
+[Column-shaped reads](#column-shaped-reads)), `fetch_threads` (64), `relayout_min_leaves` (64: tables with at
 least this many leaf pages get regrouped by merging when they are scattered).
 
 Read-ahead installs a statement hook (`sqlite3_trace_v2`) on each
