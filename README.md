@@ -19,8 +19,8 @@ See [PLAN.md](PLAN.md) for the design reasoning.
    object (`log/00000000000000000042`) with an "only if it does not exist
    yet" request. That one request is the commit. If two writers race, exactly
    one wins; the loser gets an error and nothing of its work is visible.
-2. **Big writes upload while you write.** Changed pages beyond a memory budget
-   (64 MB by default) are uploaded early, in parallel, as their own objects,
+2. **Big writes upload while you write.** Changed pages beyond a share of
+   the memory budget (see [Memory](#memory)) are uploaded early, in parallel, as their own objects,
    so a large transaction costs little extra time at `COMMIT` and bounded
    memory throughout.
 3. **Readers see consistent snapshots.** A read transaction fixes the version
@@ -89,13 +89,36 @@ The directory is removed when the process exits, and leftovers of crashed
 processes are removed by the next one. Set `use_local_disk: false` to keep
 nothing on local disk.
 
-Useful settings on `Config` (all have defaults): `mem_cache_bytes`,
-`disk_cache`, `use_local_disk` (on), `write_buffer_bytes`, `scratch_mem_bytes`, `scratch_dir`,
+### Memory
+
+cloud-sqlite works out how much memory it may use, with no setting: a
+quarter of what the process may use, which is the container's memory limit
+(its cgroup, v1 or v2) or else the machine's memory, at least 8 MiB and at
+most 256 MiB per open database. The rest is left for SQLite, your program,
+and the operating system's cache of local files, which a container's limit
+also counts. Everything cloud-sqlite holds comes out of that budget:
+
+| Share | For |
+|---|---|
+| 3/8 | cached pages and page-map pieces (`mem_cache_bytes`) |
+| 1/4 | column data prepared ahead of a scan (read-ahead goes only as far as this holds) |
+| 1/8 | changed pages before they are uploaded early (`write_buffer_bytes`) |
+| 1/8 | pages copied by one merge (`merge_budget_bytes`) |
+| 1/16 | each temporary file before it spills to disk (`scratch_mem_bytes`) |
+
+Fetch and upload threads, and how much one read may fetch, scale with it
+too. `Config::set_memory_bytes` sets a different total. Measured: every
+test of the memory study (big GROUP BY, COUNT DISTINCT, sort, window
+function, join, sorted copy of a 4M-row table) finished in a container
+capped at 64 MiB; see [BENCHMARKS.md](BENCHMARKS.md#under-a-hard-memory-cap-december-2026).
+
+Useful settings on `Config` (all have defaults): `set_memory_bytes`,
+`disk_cache`, `use_local_disk` (on), `scratch_dir`,
 `read_only`, `refresh_interval`, `gc_retention` (extra history to keep,
 zero by default), `gc_grace`, `reader_lease`, `tracker_interval`,
 `checkpoint_log_entries`, `merge_below_bytes`, `read_ahead` (on by
 default), `project_columns` (on: see
-[Column-shaped reads](#column-shaped-reads)), `fetch_threads` (64), `relayout_min_leaves` (64: tables with at
+[Column-shaped reads](#column-shaped-reads)), `relayout_min_leaves` (64: tables with at
 least this many leaf pages get regrouped by merging when they are scattered).
 
 Read-ahead installs a statement hook (`sqlite3_trace_v2`) on each
