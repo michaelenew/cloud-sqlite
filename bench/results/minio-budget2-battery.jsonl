@@ -1,0 +1,16 @@
+{"system":"cloud-s3","test":"bulk_load","ms":1257.195,"rows":1000000,"net_requests":13,"net_mib":0.01,"net_window_us":[7311591346,7312849126]}
+{"system":"cloud-s3","test":"small_inserts","ms":24.759,"per":"commit","net_requests":2156,"net_mib":1.26,"net_window_us":[7312849468,7337608437]}
+{"system":"cloud-s3","test":"small_updates","ms":26.800,"per":"commit","net_requests":3494,"net_mib":45.47,"net_window_us":[7337608714,7364409455]}
+{"system":"cloud-s3","test":"bulk_update_10pct","ms":588.049,"net_requests":220,"net_mib":0.74,"net_window_us":[7364409748,7364998169]}
+{"system":"cloud-s3","test":"merge","ms":2409.336,"passes":2,"net_requests":1029,"net_mib":33.64,"net_window_us":[7364998472,7367408409]}
+{"system":"cloud-s3","test":"point_lookup_cold","ms":51.512,"per":"lookup","net_requests":5,"net_mib":1.37,"net_window_us":[7372880418,7372930229]}
+{"system":"cloud-s3","test":"agg_group_by_cold","ms":558.971,"result":275164502.36,"net_requests":32,"net_mib":5.92,"net_window_us":[7373132605,7373692080]}
+{"system":"cloud-s3","test":"agg_group_by_warm","ms":413.607,"net_requests":2,"net_mib":0.00,"net_window_us":[7374558921,7374947254]}
+{"system":"cloud-s3","test":"filter_scan_cold","ms":261.245,"result":17046.00,"net_requests":30,"net_mib":7.53,"net_window_us":[7375155898,7375417618]}
+{"system":"cloud-s3","test":"filter_scan_warm","ms":41.938,"net_requests":0,"net_mib":0.00,"net_window_us":[7375505643,7375547693]}
+{"system":"cloud-s3","test":"join_group_by_cold","ms":865.195,"result":200113928.84,"net_requests":47,"net_mib":8.58,"net_window_us":[7375755702,7376621302]}
+{"system":"cloud-s3","test":"join_group_by_warm","ms":731.809,"net_requests":3,"net_mib":0.00,"net_window_us":[7378070954,7378804358]}
+{"system":"cloud-s3","test":"point_lookup_warm","ms":0.004,"per":"lookup","net_requests":0,"net_mib":0.00,"net_window_us":[7379650391,7379659203]}
+{"system":"cloud-s3","test":"range_1000_rows","ms":0.342,"per":"query","net_requests":0,"net_mib":0.00,"net_window_us":[7379659442,7379728043]}
+{"system":"cloud-s3","test":"stored_size","ms":0.000,"mib":13.7}
+{"system":"cloud-s3","test":"peak_memory","ms":0.000,"mib":444.8}

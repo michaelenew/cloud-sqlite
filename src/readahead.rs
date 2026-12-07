@@ -718,11 +718,12 @@ impl Database {
                 if s.keep.is_some() && grouped {
                     s.max = self.projected_window(snap);
                     s.by_memory = true;
-                    // Start with a group's worth and grow as SQLite reads:
-                    // what each page takes is not known until some are
-                    // prepared.
+                    // Start at the whole window: until pages have been
+                    // prepared, it assumes the worst (two whole pages
+                    // each), so it fits in memory; it widens once what
+                    // pages really take has been measured.
                     if !h.limited {
-                        s.window = crate::colgroup::MAX_PAGES.min(s.max);
+                        s.window = s.max;
                     }
                 }
                 s.top_up(self, snap);
@@ -807,8 +808,8 @@ impl Database {
             // Projected pages cost little each: start wider.
             // (Only where the table's leaves are in column groups.)
             let grouped = keep.is_some() && self.in_group(snap, pgno);
-            let first = if grouped { max / 8 } else { self.cfg.read_ahead_bytes / ps };
             let max = if grouped { self.projected_window(snap) } else { max };
+            let first = if grouped { max / 8 } else { self.cfg.read_ahead_bytes / ps };
             let mut s = Stream::new(None, it, first.max(8), max);
             s.keep = keep.cloned();
             s.by_memory = grouped;

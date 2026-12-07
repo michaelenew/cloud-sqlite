@@ -819,6 +819,72 @@ Raw rows: `bench/results/memory-caps.jsonl` (`bench/memory.sh` runs it).
   transaction was bigger than SQLite's page cache failed with a disk I/O
   error (see `tests/basic.rs`, `first_transaction_bigger_than_the_page_cache`).
 
+### After the memory budget (December 2026)
+
+Two changes since the study above:
+
+- **One memory budget.** cloud-sqlite now reads the container's limit
+  (cgroup v1 or v2, else the machine's memory) and takes a quarter of it,
+  between 8 and 256 MiB. Every cache, the pages prepared ahead of a scan,
+  the write buffer, temporary files, merging, reads in flight and the
+  number of fetch and upload threads are shares of that one number. No
+  settings were changed for these runs.
+- **No more rebuilding.** A scan that reads a few columns went so far
+  ahead (the whole table) that the pages it had prepared were dropped
+  before SQLite reached them, then prepared again. Read-ahead now goes
+  only as far as the memory for prepared pages holds, measured as the scan
+  runs. Temporary files on local disk also move in 4 KiB pieces instead of
+  256 KiB, which had made a temporary index copy ~64 times more than it
+  used.
+
+**cloud-sqlite, seconds per test under each cap** (peak memory in MB)
+
+| Test | 32 MiB | 64 MiB | 128 MiB | 256 MiB | 1024 MiB |
+|---|---:|---:|---:|---:|---:|
+| Scan | 4.0 | 2.3 | 1.4 | 1.1 | 0.8 |
+| GROUP BY 2M keys | 6.8 | 4.5 | 3.5 | 3.0 | 2.9 |
+| COUNT DISTINCT text | 254 | 123 | 38.7 | 18.2 | 18.5 |
+| Sort all rows | 7.9 | 5.6 | 4.2 | 3.3 | 3.2 |
+| Window rank | 12.6 | 7.3 | 6.2 | 5.9 | 5.5 |
+| Join 4M x 2M | killed | 82.6 | 10.0 | 9.7 | 9.4 |
+| Write sorted copy | killed | 14.9 | 10.3 | 7.6 | 4.9 |
+| Finished | 5 of 7 | 7 of 7 | 7 of 7 | 7 of 7 | 7 of 7 |
+| Peak memory | | 38-60 | 55-82 | 81-144 | 147-409 |
+
+Before: 0 of 6 at 64 and 128 MiB, 2 of 6 at 256 MiB; COUNT DISTINCT 387 s
+and the join 150 s even at 1024 MiB. A later run, after the read-ahead
+change below, finished the join at 64 MiB in 50 s and COUNT DISTINCT in
+110 s.
+
+At 32 MiB the join and the sorted copy are still killed, in their first
+half second: the burst of starting fetches and SQLite's own memory go
+over before the budget's limits take hold. Stock SQLite, which has no
+fetching to do, still finishes everything at 32 MiB, and is still 2-6x
+faster than cloud-sqlite on the temporary-index tests at small caps.
+
+**Did scans get slower?** Starting read-ahead small (one column group)
+made first reads of one column up to 2.6x slower on wide tables, so it now
+starts at the full memory-safe window: before anything is measured, it
+assumes each page takes two whole pages of memory. Against the runs before
+the budget (cloud-s3, ms):
+
+| Test | Before | After |
+|---|---:|---:|
+| Aggregate, cold | 666 | 559 |
+| Filter scan, cold | 233 | 261 |
+| Join, cold | 1023 | 865 |
+| One column, first read, width 4 | 116 | 116 |
+| One column, first read, width 16 | 112 | 120 |
+| One column, first read, width 64 | 119 | 165-183 |
+| One column, first read, width 256 | 334 | 333 |
+| GROUP BY two columns, first read, width 256 | 1571 | 384 |
+
+The width-64 first read is still ~50 ms slower: there the measured cost
+per page keeps the window smaller than before. Raw rows:
+`bench/results/memory-budget.jsonl`, `minio-budget2-battery.jsonl`,
+`minio-budget2-wide.jsonl` (and `minio-budget-*.jsonl`, the runs with the
+small starting window).
+
 ## Recommendations for cloud-sqlite
 
 1. **Default temporary files to local disk when the machine has one** (done,

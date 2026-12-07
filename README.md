@@ -110,7 +110,8 @@ Fetch and upload threads, and how much one read may fetch, scale with it
 too. `Config::set_memory_bytes` sets a different total. Measured: every
 test of the memory study (big GROUP BY, COUNT DISTINCT, sort, window
 function, join, sorted copy of a 4M-row table) finished in a container
-capped at 64 MiB; see [BENCHMARKS.md](BENCHMARKS.md#under-a-hard-memory-cap-december-2026).
+capped at 64 MiB, and 5 of 7 at 32 MiB (the join and the sorted copy are
+killed there); see [BENCHMARKS.md](BENCHMARKS.md#after-the-memory-budget-december-2026).
 
 Useful settings on `Config` (all have defaults): `set_memory_bytes`,
 `disk_cache`, `use_local_disk` (on), `scratch_dir`,
