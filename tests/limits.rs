@@ -47,16 +47,10 @@ fn database_far_larger_than_memory() {
     let _ = std::fs::remove_dir_all(&dir);
     let fs: Arc<dyn Store> = FsStore::new(&dir).unwrap();
     let counted = Arc::new(Counting::new(fs));
-    let budget = |c: &mut cloudsqlite::Config| {
-        c.mem_cache_bytes = 2 << 20;
-        c.write_buffer_bytes = 4 << 20;
-        c.segment_bytes = 4 << 20;
-        c.scratch_mem_bytes = 2 << 20;
-        c.read_ahead_bytes = 256 << 10;
-        c.upload_threads = 4;
-    };
+    // cloud-sqlite's whole budget, as on a machine with 64 MiB of memory.
+    let budget_mib = 16.0;
+    let budget = move |c: &mut cloudsqlite::Config| c.set_memory_bytes((budget_mib as usize) << 20);
     let pragmas = "PRAGMA cache_size=-2000;"; // SQLite's own cache: 2 MB
-    let budget_mib = 2.0 + 4.0 + 2.0 + 2.0;
 
     let w = Machine::new(counted.clone(), budget);
     let c = w.open("big");

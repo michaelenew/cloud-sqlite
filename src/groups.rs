@@ -28,7 +28,7 @@ fn built_shard(loc: &Loc) -> usize {
 }
 
 /// Projected groups kept ready to hand out pages: at most this many, and
-/// in all at most an eighth of the cache's budget in bytes.
+/// in all at most half of `Config::ready_bytes`.
 const PROJECTED_GROUPS: usize = 4096;
 
 /// A group with the parts one column set needs, indexed by page.
@@ -114,6 +114,11 @@ pub struct GroupState {
     built: [Mutex<Option<lru::LruCache<BuiltKey, Arc<[u8]>>>>; BUILT_SHARDS],
     built_bytes: [std::sync::atomic::AtomicUsize; BUILT_SHARDS],
     built_skips: std::sync::atomic::AtomicUsize,
+    /// Memory a projected page has been taking, in its group and built:
+    /// last seen, per page (0: none seen yet). Read-ahead uses them to go
+    /// only as far ahead as `Config::ready_bytes` holds.
+    group_per_page: std::sync::atomic::AtomicUsize,
+    built_per_page: std::sync::atomic::AtomicUsize,
     /// Sizes seen in the last group read, to size the first read of the
     /// next: the head's length, and per column set, where its last part
     /// ended and how many bytes its parts took. Groups of one table are
@@ -369,21 +374,21 @@ impl Database {
         missing.sort_unstable_by_key(|m| (m.0.0, m.1));
         missing.dedup_by_key(|m| (m.0.0, m.1));
         const GAP: u32 = 16 << 10;
-        const MAX_READ: u32 = 16 << 20;
+        // Neighbouring parts are read together up to this size, so that all
+        // the reads in flight at once stay within an eighth of the memory.
+        let threads = self.cfg.fetch_threads.max(1);
+        let max_read = (self.cfg.memory_bytes / 8 / threads).clamp(256 << 10, 16 << 20) as u32;
         let mut reads: Vec<(ObjRef, u32, u32, Vec<(u32, usize, usize)>)> = vec![];
         for (obj, off, g, i) in missing {
             let stored = heads[g].0.parts[i].stored;
             match reads.last_mut() {
-                Some((o, s, e, v)) if *o == obj && off >= *e && off - *e <= GAP && off + stored - *s <= MAX_READ => {
+                Some((o, s, e, v)) if *o == obj && off >= *e && off - *e <= GAP && off + stored - *s <= max_read => {
                     *e = off + stored;
                     v.push((off, g, i));
                 }
                 _ => reads.push((obj, off, off + stored, vec![(off, g, i)])),
             }
         }
-        // A row read wants every column of a group: one request per column,
-        // all at once.
-        let threads = self.cfg.fetch_threads.max(reads.len().min(256)).max(1);
         let fetched = crate::engine::par_map(reads, threads, |(obj, s, e, v)| -> Result<Vec<(usize, usize, Arc<[u8]>)>> {
             let b = self.store.get_range(&self.key(&obj.key()), s as u64, e as u64)?;
             let mut got = vec![];
@@ -421,7 +426,11 @@ impl Database {
     /// Groups in runs (`locs`) ready to hand out pages with only the
     /// columns in `keep`: their heads and the parts wanted are fetched
     /// together, one read per column for neighbouring groups.
-    pub fn runs_projected(&self, locs: &[Loc], keep: &Arc<[bool]>) -> Result<Vec<Arc<Projected>>> {
+    ///
+    /// `extend`: a single group asked for (a reader's miss, where a scan
+    /// starts) brings the groups after it in its run too. Read-ahead, which
+    /// already asks for what it wants ahead, does not extend.
+    pub fn runs_projected(&self, locs: &[Loc], keep: &Arc<[bool]>, extend: bool) -> Result<Vec<Arc<Projected>>> {
         let mut out: Vec<Option<Arc<Projected>>> = locs.iter().map(|l| self.projected_cached(l, keep)).collect();
         let todo: Vec<usize> = (0..locs.len()).filter(|&i| out[i].is_none()).collect();
         if !todo.is_empty() {
@@ -430,7 +439,8 @@ impl Database {
             // One group missed on its own (where a scan starts): fetch the
             // columns for the groups after it in the run too, in the same
             // reads; their heads came with its head.
-            if let ([l], [(h, _)]) = (&tl[..], &heads[..])
+            if extend
+                && let ([l], [(h, _)]) = (&tl[..], &heads[..])
                 && let Some(run) = h.run
             {
                 let (obj, end) = (l.obj, l.off - run.back + run.heads_len);
@@ -455,6 +465,7 @@ impl Database {
                 let cols: Vec<Option<Arc<[u8]>>> = (0..head.columns()).map(|j| parts.get(&(j + 1)).cloned()).collect();
                 let refs: Vec<Option<&[u8]>> = cols.iter().map(|c| c.as_deref()).collect();
                 let starts = colgroup::index(&head, &skel, &refs)?;
+        self.stats.projected_groups.fetch_add(1, Relaxed);
                 let p = Arc::new(Projected { head, skel, cols, starts, keep: keep.clone() });
                 self.keep_projected(&locs[i], p.clone());
                 out[i] = Some(p);
@@ -475,6 +486,7 @@ impl Database {
                 if self.built_page(&pl, &p.keep, ps).is_none()
                     && let Ok(page) = p.page(slot as u8, st.pgno)
                 {
+                    self.stats.built_pages.fetch_add(1, Relaxed);
                     self.keep_built(&pl, &p.keep, &page);
                 }
             }
@@ -638,15 +650,16 @@ impl Database {
         expand(&c, page_size)
     }
 
-    /// Keep a projected leaf page for `built_page`, within a quarter of the
-    /// cache's budget. Kept without the empty space in its middle.
+    /// Keep a projected leaf page for `built_page`, within half of
+    /// `Config::ready_bytes`. Kept without the empty space in its middle.
     pub fn keep_built(&self, loc: &Loc, keep: &Arc<[bool]>, page: &[u8]) {
         let Some(page) = compact(page) else { return };
         let k: BuiltKey = (loc.obj.0, loc.off, loc.len, Cols::of(keep));
         let sh = built_shard(loc);
-        let limit = self.cache.budget() / 4 / BUILT_SHARDS;
+        let limit = self.cfg.ready_bytes() / 2 / BUILT_SHARDS;
         let held = &self.groups.built_bytes[sh];
         let n = page.len();
+        self.groups.built_per_page.store(n + 64, Relaxed);
         // Full: admit only now and then. A scan larger than the store would
         // otherwise evict each page just before it comes round again, and
         // nothing would ever be found; this way most of what is kept stays.
@@ -670,6 +683,19 @@ impl Database {
         }
     }
 
+    /// Memory one projected page takes from `Config::ready_bytes` while
+    /// prepared ahead, going by the last pages seen (before any, a whole
+    /// page each, to be safe). A page is held twice, its share of its
+    /// group and built, in two stores of half the memory each, so the one
+    /// that fills first sets it.
+    pub fn ready_per_page(&self, page_size: usize) -> usize {
+        let g = self.groups.group_per_page.load(Relaxed);
+        let b = self.groups.built_per_page.load(Relaxed);
+        let g = if g == 0 { page_size } else { g };
+        let b = if b == 0 { page_size } else { b };
+        (2 * g.max(b)).max(64)
+    }
+
     /// Whether the group at `loc` is ready for `keep`.
     pub fn has_projected(&self, loc: &Loc, keep: &Arc<[bool]>) -> bool {
         let pk: ProjKey = (loc.obj.0, loc.off, Cols::of(keep));
@@ -683,7 +709,7 @@ impl Database {
             return Ok(p);
         }
         if loc.obj.is_run() {
-            return Ok(self.runs_projected(std::slice::from_ref(loc), keep)?.pop().unwrap());
+            return Ok(self.runs_projected(std::slice::from_ref(loc), keep, true)?.pop().unwrap());
         }
         // First read: the head with some room to spare, and the wanted
         // parts too if, going by the last group, they follow closely.
@@ -713,6 +739,7 @@ impl Database {
         let cols: Vec<Option<Arc<[u8]>>> = (0..head.columns()).map(|j| parts.get(&(j + 1)).cloned()).collect();
         let refs: Vec<Option<&[u8]>> = cols.iter().map(|c| c.as_deref()).collect();
         let starts = colgroup::index(&head, &skel, &refs)?;
+        self.stats.projected_groups.fetch_add(1, Relaxed);
         let p = Arc::new(Projected { head, skel, cols, starts, keep: keep.clone() });
         self.keep_projected(loc, p.clone());
         Ok(p)
@@ -723,11 +750,12 @@ impl Database {
         self.groups.projected.lock().as_mut()?.get(&pk).cloned()
     }
 
-    /// Keep a projected group, within an eighth of the cache's budget.
+    /// Keep a projected group, within half of `Config::ready_bytes`.
     fn keep_projected(&self, loc: &Loc, p: Arc<Projected>) {
         let pk: ProjKey = (loc.obj.0, loc.off, Cols::of(&p.keep));
-        let limit = (self.cache.budget() / 8).max(16 << 20);
+        let limit = self.cfg.ready_bytes() / 2;
         let size = p.bytes();
+        self.groups.group_per_page.store(size / p.starts.len().max(1), Relaxed);
         let mut g = self.groups.projected.lock();
         let l = g.get_or_insert_with(|| lru::LruCache::new(std::num::NonZeroUsize::new(PROJECTED_GROUPS).unwrap()));
         let held = &self.groups.projected_bytes;

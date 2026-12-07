@@ -25,6 +25,11 @@ pub struct Config {
     pub store: Arc<dyn Store>,
     /// Prepended to every key, e.g. `"prod/"`. Database `x` lives under `{prefix}x/`.
     pub prefix: String,
+    /// All the memory one open database may use: by default a quarter of
+    /// what the process may use (see `memory`). The limits below are
+    /// shares of it, set by `Config::new` and `set_memory_bytes`; set one
+    /// directly only to test it.
+    pub memory_bytes: usize,
     /// Memory for decoded pages and manifest leaves.
     pub mem_cache_bytes: usize,
     /// Local-disk tier for pages: directory and byte budget. `None`: on
@@ -110,14 +115,15 @@ pub struct Config {
 
 impl Config {
     pub fn new(store: Arc<dyn Store>) -> Config {
-        Config {
+        let mut c = Config {
             store,
             prefix: String::new(),
-            mem_cache_bytes: 64 << 20,
+            memory_bytes: 0,
+            mem_cache_bytes: 0,
             disk_cache: None,
-            write_buffer_bytes: 64 << 20,
-            segment_bytes: 16 << 20,
-            scratch_mem_bytes: 8 << 20,
+            write_buffer_bytes: 0,
+            segment_bytes: 0,
+            scratch_mem_bytes: 0,
             scratch_dir: None,
             use_local_disk: true,
             read_only: false,
@@ -126,8 +132,8 @@ impl Config {
             compression_level: 1,
             checkpoint_log_entries: 64,
             checkpoint_pages: 50_000,
-            upload_threads: 8,
-            fetch_threads: 64,
+            upload_threads: 0,
+            fetch_threads: 0,
             read_ahead: true,
             project_columns: true,
             commit_retries: 3,
@@ -137,14 +143,45 @@ impl Config {
             tracker_interval: Duration::from_secs(15),
             reader_lease: Duration::from_secs(5 * 60),
             merge_below_bytes: 4 << 20,
-            merge_budget_bytes: 64 << 20,
+            merge_budget_bytes: 0,
             merge_min_objects: 8,
             relayout_min_leaves: 64,
             group_bytes: crate::colgroup::TARGET_BYTES,
             gc_every_checkpoints: 16,
             idle_recheck: Duration::from_secs(30),
             wal_test_pause: Duration::ZERO,
-        }
+        };
+        c.set_memory_bytes(crate::memory::auto_budget());
+        c
+    }
+
+    /// Use `bytes` of memory in all (at least `memory::MIN_BUDGET`), and
+    /// share it out:
+    ///
+    /// - 3/8 for cached pages (`mem_cache_bytes`);
+    /// - 1/4 for column data prepared ahead of scans (`ready_bytes`);
+    /// - 1/8 for changed pages before they are uploaded early
+    ///   (`write_buffer_bytes`), in objects of 1/16 (`segment_bytes`);
+    /// - 1/8 for pages copied by one merge (`merge_budget_bytes`);
+    /// - 1/16 for each temporary file before it spills (`scratch_mem_bytes`);
+    /// - and threads fetching and uploading in proportion, so reads in
+    ///   flight stay a small share too.
+    pub fn set_memory_bytes(&mut self, bytes: usize) {
+        let b = bytes.max(crate::memory::MIN_BUDGET);
+        self.memory_bytes = b;
+        self.mem_cache_bytes = b / 8 * 3;
+        self.write_buffer_bytes = b / 8;
+        self.segment_bytes = (b / 16).clamp(512 << 10, 16 << 20);
+        self.merge_budget_bytes = (b / 8) as u64;
+        self.scratch_mem_bytes = (b / 16).clamp(256 << 10, 8 << 20);
+        self.fetch_threads = (b >> 22).clamp(2, 64);
+        self.upload_threads = (b >> 25).clamp(2, 8);
+    }
+
+    /// Memory for column data prepared ahead of scans (`memory_bytes`/4):
+    /// column groups ready to build pages from, and built pages.
+    pub fn ready_bytes(&self) -> usize {
+        self.memory_bytes / 4
     }
 }
 
@@ -245,6 +282,12 @@ pub struct DbStats {
     pub grouped_pages: AtomicU64,
     /// Of those, pages in groups laid out in runs.
     pub run_pages: AtomicU64,
+    /// Projected pages built from column groups (by readers and read-ahead).
+    pub built_pages: AtomicU64,
+    /// Column groups prepared for a column set (fetched and indexed).
+    pub projected_groups: AtomicU64,
+    /// Of those, prepared because a reader needed one that was not ready.
+    pub reader_groups: AtomicU64,
     /// Read-ahead streams started because a statement's plan scans a tree.
     pub hinted_streams: AtomicU64,
     /// Read-ahead streams started because misses followed tree order.

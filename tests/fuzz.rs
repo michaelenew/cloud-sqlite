@@ -30,6 +30,7 @@ struct Tweak {
     compression: i32,
     scratch: usize,
     group: usize,
+    memory: usize,
 }
 
 impl Tweak {
@@ -43,9 +44,13 @@ impl Tweak {
             compression: r.random_range(0..2),
             scratch: [256 << 10, 8 << 20][r.random_range(0..2)],
             group: [8 << 10, 64 << 10, 1 << 20][r.random_range(0..3)],
+            memory: [8 << 20, 32 << 20, 256 << 20][r.random_range(0..3)],
         }
     }
     fn apply(self, c: &mut Config) {
+        // The whole budget first (it sets everything below, thread counts
+        // and shares included), then the extremes tried one by one.
+        c.set_memory_bytes(self.memory);
         c.write_buffer_bytes = self.write_buffer;
         c.segment_bytes = self.write_buffer.max(256 << 10);
         c.mem_cache_bytes = self.cache;

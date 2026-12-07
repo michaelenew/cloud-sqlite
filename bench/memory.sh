@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs bench/src/bin/memory.rs under hard memory caps.
 #
-#   CGROUP=/sys/fs/cgroup/memory/<a group you may create children in> \
+#   [CGROUP=/sys/fs/cgroup/memory/<a group you may create children in>] \
 #   CAPS="64 128 256 1024" SYSTEMS="sqlite-local cloud-s3 duckdb-local duckdb-s3-parquet" \
 #   LABEL=defaults bench/memory.sh > results.jsonl
 #
@@ -18,6 +18,8 @@ SYSTEMS=${SYSTEMS:-sqlite-local cloud-s3 duckdb-local duckdb-s3-parquet}
 TESTS=${TESTS:-scan group_by_2m_keys count_distinct_text sort_all_rows window_rank join_2m write_sorted_copy}
 TIMEOUT=${TIMEOUT:-600}
 LABEL=${LABEL:-defaults}
+# Default: this shell's own memory cgroup (v1).
+CGROUP=${CGROUP:-/sys/fs/cgroup/memory$(awk -F: '$2 == "memory" {print $3}' /proc/self/cgroup)}
 G=$CGROUP/memstudy
 ERR=$(mktemp)
 mkdir -p "$G"

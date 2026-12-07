@@ -283,13 +283,17 @@ fn projected_pages_change_no_result() {
         // Small groups: tables of a few hundred rows get many, laid out in
         // runs.
         let group = [8 << 10, 32 << 10, 1 << 20][r.random_range(0..3)];
+        // A small budget prepares little ahead of a scan.
+        let memory = [8 << 20, 32 << 20, 256 << 20][r.random_range(0..3)];
         let ma = Machine::new(common::mem(), |c| {
+            c.set_memory_bytes(memory);
             c.group_bytes = group;
             if small {
                 c.mem_cache_bytes = 256 << 10;
             }
         });
         let mb = Machine::new(common::mem(), |c| {
+            c.set_memory_bytes(memory);
             c.project_columns = false;
             c.group_bytes = group;
             if small {

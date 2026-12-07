@@ -64,14 +64,19 @@ impl CloudVfs {
             None if self.cfg.use_local_disk => crate::localdisk::base().map(|b| b.to_path_buf()),
             None => None,
         };
-        let (spill, fallback) = match local {
-            Some(d) => (Spill::Dir(d), Some(bucket())),
+        // SQLite reads and writes temporary files a page at a time, often
+        // all over the file (a temporary index). On local disk each chunk
+        // that comes and goes is a cheap system call, so chunks are small,
+        // a couple of pages: a page read then moves little more than the
+        // page. In the bucket each one is a request, so they are large.
+        let (spill, fallback, chunk) = match local {
+            Some(d) => (Spill::Dir(d), Some(bucket()), 4 << 10),
             None => {
                 let (store, prefix) = bucket();
-                (Spill::Bucket { store, prefix }, None)
+                (Spill::Bucket { store, prefix }, None, 256 << 10)
             }
         };
-        ScratchConfig { chunk: 256 << 10, mem_per_file: self.cfg.scratch_mem_bytes, spill, fallback }
+        ScratchConfig { chunk, mem_per_file: self.cfg.scratch_mem_bytes, spill, fallback }
     }
 }
 
@@ -256,6 +261,11 @@ struct ProjState {
     header: Option<(u32, usize)>,
     /// Pages handed out by `fetch` and not yet released.
     mapped: HashMap<usize, Box<[u8]>>,
+    /// The column group the last projected page was built from (where it is
+    /// stored, the columns kept): the next pages usually come from it too,
+    /// and holding it here means they never wait for it to be prepared
+    /// again, however busy the shared caches are.
+    group: Option<((u64, u32), Arc<[bool]>, Arc<crate::groups::Projected>)>,
 }
 
 struct Active {
@@ -543,8 +553,19 @@ impl FileImpl for MainFile {
             Ok(Some(loc)) if loc.obj.is_group() => match self.db.peek(&snap, pgno) {
                 Some(full) => crate::projection::project_leaf(&full, usable, &keep),
                 None => match {
-                    self.db.fetcher.wait(&crate::readahead::projecting_key(&loc), std::time::Duration::from_secs(30));
-                    self.db.group_projected(&loc, &keep).and_then(|g| g.page(loc.slot(), pgno))
+                    self.db.stats.built_pages.fetch_add(1, Relaxed);
+                    let at = (loc.obj.0, loc.off);
+                    match &self.proj.group {
+                        Some((a, k, g)) if *a == at && **k == *keep => Ok(g.clone()),
+                        _ => {
+                            self.db.fetcher.wait(&crate::readahead::projecting_key(&loc), std::time::Duration::from_secs(30));
+                            if !self.db.has_projected(&loc, &keep) {
+                                self.db.stats.reader_groups.fetch_add(1, Relaxed);
+                            }
+                            self.db.group_projected(&loc, &keep).inspect(|g| self.proj.group = Some((at, keep.clone(), g.clone())))
+                        }
+                    }
+                    .and_then(|g| g.page(loc.slot(), pgno))
                 } {
                     Ok(p) => Some(p),
                     Err(e) => {
@@ -717,7 +738,7 @@ impl FileImpl for MainFile {
                 let c = &self.db.cache.stats;
                 let d = &self.db.stats;
                 Some(Ok(Some(format!(
-                    "version={} gets={} get_bytes={} puts={} put_bytes={} lists={} cache_hits={} cache_misses={} cache_used={} commits={} conflicts={} checkpoints={} staged_pages={} page_fetches={} prefetched_pages={} projected_pages={} grouped_pages={} run_pages={} hinted_streams={} detected_streams={}",
+                    "version={} gets={} get_bytes={} puts={} put_bytes={} lists={} cache_hits={} cache_misses={} cache_used={} commits={} conflicts={} checkpoints={} staged_pages={} page_fetches={} prefetched_pages={} projected_pages={} grouped_pages={} run_pages={} built_pages={} projected_groups={} reader_groups={} hinted_streams={} detected_streams={}",
                     self.snap().version,
                     s.gets.load(Relaxed),
                     s.get_bytes.load(Relaxed),
@@ -736,6 +757,9 @@ impl FileImpl for MainFile {
                     d.projected_pages.load(Relaxed),
                     d.grouped_pages.load(Relaxed),
                     d.run_pages.load(Relaxed),
+                    d.built_pages.load(Relaxed),
+                    d.projected_groups.load(Relaxed),
+                    d.reader_groups.load(Relaxed),
                     d.hinted_streams.load(Relaxed),
                     d.detected_streams.load(Relaxed),
                 ))))

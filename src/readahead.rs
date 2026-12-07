@@ -289,7 +289,7 @@ impl Database {
         if job.obj.is_run() {
             let mut built = vec![];
             let r = match &job.keep {
-                Some(keep) => self.runs_projected(&job.runs, keep).map(|g| built = g),
+                Some(keep) => self.runs_projected(&job.runs, keep, false).map(|g| built = g),
                 None => self.runs_whole(&job.runs).map(|_| ()),
             };
             let got = match r {
@@ -549,18 +549,25 @@ struct Stream {
     set: HashSet<u32>,
     window: usize,
     max: usize,
+    /// A projected scan of column groups: `max` follows what the memory
+    /// for prepared column data holds, measured as the scan goes.
+    by_memory: bool,
     consumed: usize,
     exhausted: bool,
 }
 
 impl Stream {
     fn new(root: Option<u32>, iter: TreeIter, window: usize, max: usize) -> Stream {
-        Stream { root, keep: None, iter, ahead: VecDeque::new(), set: HashSet::new(), window: window.min(max).max(1), max, consumed: 0, exhausted: false }
+        Stream { root, keep: None, iter, ahead: VecDeque::new(), set: HashSet::new(), window: window.min(max).max(1), max, by_memory: false, consumed: 0, exhausted: false }
     }
 
     /// Keep `window` leaves requested ahead; refill in batches of at least
     /// half a window so that neighbours share range reads.
     fn top_up(&mut self, db: &Database, snap: &Snapshot) {
+        if self.by_memory {
+            self.max = db.projected_window(snap);
+            self.window = self.window.min(self.max);
+        }
         if self.exhausted || self.ahead.len() > self.window / 2 {
             return;
         }
@@ -656,12 +663,14 @@ impl Database {
         (self.cache.budget() / 4 / ps / 2).max(4)
     }
 
-    /// Largest window of a projected stream, in pages. It holds little
-    /// memory per page (only the columns read), so it is sized to keep
-    /// every fetch thread busy twice over with whole column groups (up to
-    /// 256 pages each), rather than by the cache.
-    fn projected_window(&self, max: usize) -> usize {
-        max.max(self.cfg.fetch_threads.max(1) * 2 * crate::colgroup::MAX_PAGES)
+    /// Largest window of a projected stream, in pages: as many as the
+    /// memory for prepared column data holds (`Config::ready_bytes`), at
+    /// what projected pages have been taking each, and at least one whole
+    /// column group. Going further ahead would prepare pages only to drop
+    /// them before the reader gets there, and prepare them again.
+    fn projected_window(&self, snap: &Snapshot) -> usize {
+        let ps = snap.page_size.max(512) as usize;
+        (self.cfg.ready_bytes() / self.ready_per_page(ps)).max(crate::colgroup::MAX_PAGES)
     }
 
     /// `read_page` for a connection: keeps its read-ahead going.
@@ -707,9 +716,13 @@ impl Database {
                 // pages are fetched whole even when projected.)
                 let grouped = s.iter.peek_leaf().is_some_and(|l| self.in_group(snap, l));
                 if s.keep.is_some() && grouped {
-                    s.max = self.projected_window(max);
+                    s.max = self.projected_window(snap);
+                    s.by_memory = true;
+                    // Start with a group's worth and grow as SQLite reads:
+                    // what each page takes is not known until some are
+                    // prepared.
                     if !h.limited {
-                        s.window = s.max;
+                        s.window = crate::colgroup::MAX_PAGES.min(s.max);
                     }
                 }
                 s.top_up(self, snap);
@@ -795,9 +808,10 @@ impl Database {
             // (Only where the table's leaves are in column groups.)
             let grouped = keep.is_some() && self.in_group(snap, pgno);
             let first = if grouped { max / 8 } else { self.cfg.read_ahead_bytes / ps };
-            let max = if grouped { self.projected_window(max) } else { max };
+            let max = if grouped { self.projected_window(snap) } else { max };
             let mut s = Stream::new(None, it, first.max(8), max);
             s.keep = keep.cloned();
+            s.by_memory = grouped;
             s.top_up(self, snap);
             self.stats.detected_streams.fetch_add(1, Relaxed);
             rd.add(s);

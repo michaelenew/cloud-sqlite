@@ -184,6 +184,13 @@ fn cloud_open(store: Arc<dyn cloudsqlite::store::Store>) -> (Arc<cloudsqlite::Cl
         cfg.write_buffer_bytes = mb.parse::<usize>().unwrap() << 20;
     }
     // Switches for finding where memory goes (not set in the study itself).
+    if env("NO_DISK_CACHE", "0") == "1" {
+        cfg.scratch_dir = Some(std::env::temp_dir());
+        cfg.use_local_disk = false;
+    }
+    if let Ok(mb) = std::env::var("MEMORY_MB") {
+        cfg.set_memory_bytes(mb.parse::<usize>().unwrap() << 20);
+    }
     if let Ok(n) = std::env::var("FETCH_THREADS") {
         cfg.fetch_threads = n.parse().unwrap();
     }
@@ -305,6 +312,14 @@ fn main() {
         _ => String::new(),
     };
     let peak = peak_rss_mib();
+    // cloud-sqlite's own counters, for finding where work and memory go.
+    let net = match &c {
+        Conn::Lite(l) if system == "cloud-s3" => match l.query_row("PRAGMA cloudsqlite_stats", [], |r| r.get::<_, String>(0)) {
+            Ok(st) => format!("{net},\"stats\":{st:?}"),
+            Err(_) => net,
+        },
+        _ => net,
+    };
     match res {
         Ok(v) => println!(
             "{{\"system\":\"{system}\",\"test\":\"{test}\",\"ok\":true,\"ms\":{ms:.1},\"peak_mib\":{peak:.1},\"result\":{:?}{net}}}",

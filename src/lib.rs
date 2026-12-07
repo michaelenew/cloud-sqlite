@@ -16,6 +16,7 @@ pub mod format;
 pub mod groups;
 pub mod hints;
 pub mod localdisk;
+pub mod memory;
 pub mod projection;
 pub mod lock;
 pub mod pagemap;
