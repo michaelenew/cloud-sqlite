@@ -1,0 +1,13 @@
+{"system":"sqlite-local-noupdates","test":"bulk_load","ms":886.738,"rows":1000000}
+{"system":"sqlite-local-noupdates","test":"small_inserts","ms":0.129,"per":"commit"}
+{"system":"sqlite-local-noupdates","test":"point_lookup_cold","ms":0.009,"per":"lookup"}
+{"system":"sqlite-local-noupdates","test":"agg_group_by_cold","ms":286.623,"result":275064990.00}
+{"system":"sqlite-local-noupdates","test":"agg_group_by_warm","ms":285.267}
+{"system":"sqlite-local-noupdates","test":"filter_scan_cold","ms":41.421,"result":17046.00}
+{"system":"sqlite-local-noupdates","test":"filter_scan_warm","ms":41.005}
+{"system":"sqlite-local-noupdates","test":"join_group_by_cold","ms":514.477,"result":200090000.00}
+{"system":"sqlite-local-noupdates","test":"join_group_by_warm","ms":515.463}
+{"system":"sqlite-local-noupdates","test":"point_lookup_warm","ms":0.002,"per":"lookup"}
+{"system":"sqlite-local-noupdates","test":"range_1000_rows","ms":0.053,"per":"query"}
+{"system":"sqlite-local-noupdates","test":"stored_size","ms":0.000,"mib":77.8}
+{"system":"sqlite-local-noupdates","test":"peak_memory","ms":0.000,"mib":15.0}
